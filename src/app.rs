@@ -196,6 +196,19 @@ impl App {
                 app.query = q[7..].into();
                 app.search();
             }
+            Ok(q) if q.starts_with("list:") => match sheet::read(q[5..].as_ref()) {
+                Ok(l) => app.dialog = Some(Dialog::List(l)),
+                Err(e) => app.fail(format!("{e:#}")),
+            },
+            Ok(q) if q.starts_with("index:") => app.ask_index(volumes::folder(q[6..].as_ref())),
+            Ok("which") => {
+                app.dialog = Some(Dialog::Which {
+                    vol: volumes::folder("/".as_ref()),
+                    choices: vec!["Backup01 A".into(), "Backup01 B".into()],
+                    kind: Kind::Fingerprint,
+                })
+            }
+            Ok("update") => app.dialog = Some(Dialog::Update),
             _ => {}
         }
         if app.prefs.auto_check {
@@ -1614,7 +1627,9 @@ impl App {
             return;
         };
         let mut keep = true;
-        let r = egui::Modal::new(egui::Id::unique("dialog")).show(ctx, |ui| {
+        let r = egui::Modal::new(egui::Id::unique("dialog"))
+            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18))
+            .show(ctx, |ui| {
             ui.set_width(match dlg {
                 Dialog::Report { .. } | Dialog::List(_) => 640.0,
                 _ => 440.0,
@@ -1782,7 +1797,7 @@ impl App {
                                 ui.end_row();
                                 for d in list.iter_mut() {
                                     ui.label(&d.heading);
-                                    ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(200.0));
+                                    ui.add_sized([240.0, 26.0], egui::TextEdit::singleline(&mut d.name));
                                     ui.label(count(d.folders.len() as u64));
                                     ui.end_row();
                                 }
@@ -1864,7 +1879,7 @@ impl App {
                         wrap(ui, "This is an important update.", WARN);
                     }
                     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                        wrap(ui, &rel.notes.replace("[important]", ""), theme::TEXT);
+                        wrap(ui, rel.notes.replace("[important]", "").replace("**", "").trim(), theme::TEXT);
                     });
                     if !self.update_note.is_empty() {
                         wrap(ui, &self.update_note, DIM);
