@@ -57,6 +57,8 @@ pub(super) enum Do {
     RemoveSource(usize),
     ChooseSource,
     ResolveProjects,
+    /// Export these from this library.
+    Export(String, Vec<resolve::Pick>),
     BackUp,
     AddItem(PathBuf),
     RemoveItem(usize),
@@ -115,7 +117,20 @@ fn chosen(ui: &mut Ui, v: &[PathBuf], on: bool) -> Option<usize> {
                     gone = Some(i);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(egui::Label::new(p.display().to_string()).truncate());
+                    let t = if *p == resolve::shared_folder() {
+                        let n = walkdir::WalkDir::new(p)
+                            .into_iter()
+                            .flatten()
+                            .filter(|e| e.file_type().is_file())
+                            .count();
+                        format!(
+                            "Resolve projects ({})",
+                            plural(n as u64, ".drp file", ".drp files")
+                        )
+                    } else {
+                        p.display().to_string()
+                    };
+                    ui.add(egui::Label::new(t).truncate());
                 });
             });
         });
@@ -220,18 +235,28 @@ impl App {
                 }
             }
             Do::ResolveProjects => self.begin(
-                Kind::ExportResolve,
-                "your Resolve projects".into(),
+                Kind::ListResolve,
+                "its projects".into(),
                 vec![],
                 vec![],
-                |w| {
-                    let r = resolve::export_all(
-                        &mut |n| *w.progress.now.lock().unwrap() = n.into(),
-                        &w.cancel,
-                    )?;
-                    Ok(Outcome::Exported(r))
-                },
+                |w| Ok(Outcome::Listed(resolve::list(&w.cancel)?)),
             ),
+            Do::Export(library, picks) => {
+                // Projects chosen earlier and not backed up yet stay on the list.
+                let add = self.work.sources.contains(&resolve::shared_folder());
+                self.begin(
+                    Kind::ExportResolve,
+                    plural(picks.len() as u64, "Resolve project", "Resolve projects"),
+                    vec![],
+                    vec![],
+                    move |w| {
+                        let mut now = |n: &str| *w.progress.now.lock().unwrap() = n.into();
+                        Ok(Outcome::Exported(resolve::export(
+                            &library, &picks, add, &mut now, &w.cancel,
+                        )?))
+                    },
+                );
+            }
             Do::BackUp => self.back_up(),
             Do::AddItem(p) => {
                 self.view = View::Delete;
@@ -558,16 +583,45 @@ impl App {
                     )
                 }
             }
-            Outcome::Exported(e) => {
-                if e.exported + e.unchanged > 0 {
-                    self.do_work(Do::AddSource(e.folder.clone()));
+            Outcome::Listed(l) => {
+                if l.projects.is_empty() {
+                    return Some((
+                        format!("The Resolve library \"{}\" has no projects", l.name),
+                        WARN,
+                    ));
                 }
-                let mut t = format!(
-                    "{} exported from the Resolve library \"{}\", {} unchanged",
-                    plural(e.exported, "project", "projects"),
-                    e.library,
-                    count(e.unchanged)
-                );
+                let mut rows: Vec<PickRow> = l
+                    .projects
+                    .iter()
+                    .map(|p| PickRow {
+                        project: p.clone(),
+                        on: false,
+                        into: None,
+                    })
+                    .collect();
+                // The one you worked on last is probably the one you want.
+                rows.sort_by_key(|r| std::cmp::Reverse(r.project.changed));
+                self.dialog = Some(Dialog::Pick {
+                    library: l.name.clone(),
+                    rows,
+                    filter: String::new(),
+                    failed: l.failed.clone(),
+                });
+                return None;
+            }
+            Outcome::Exported(e) => {
+                for s in &e.sources {
+                    self.do_work(Do::AddSource(s.clone()));
+                }
+                let n = e.exported + e.unchanged;
+                let mut t = if n > 0 {
+                    format!(
+                        "{} ready to back up",
+                        plural(n, "Resolve project", "Resolve projects")
+                    )
+                } else {
+                    "No Resolve projects were exported".into()
+                };
                 if !e.failed.is_empty() {
                     t += &format!(". Couldn't export {}", e.failed.join(", "));
                 }
@@ -709,16 +763,15 @@ impl App {
                             if ui.button("Add a folder…").clicked() {
                                 todo.push(Todo::Work(Do::ChooseSource));
                             }
-                            let exporting = self.running(Kind::ExportResolve);
+                            let exporting = self.running(Kind::ExportResolve)
+                                || self.running(Kind::ListResolve);
                             if ui
-                                .add_enabled(
-                                    !exporting,
-                                    egui::Button::new("Add all Resolve projects"),
-                                )
+                                .add_enabled(!exporting, egui::Button::new("Add Resolve projects…"))
                                 .on_hover_text(
-                                    "Exports every project in the library that's open in Resolve \
-                                     as a .drp file, with its stills and LUTs. Resolve has to be \
-                                     running. Save the project you have open first.",
+                                    "Shows the projects in the library that's open in Resolve, so \
+                                     you can choose. Each one is saved as a .drp file, with its \
+                                     stills and LUTs but without footage. Resolve has to be \
+                                     running.",
                                 )
                                 .clicked()
                             {
@@ -1298,6 +1351,86 @@ impl App {
             });
     }
 
+    /// Choosing which Resolve projects to export.
+    pub(super) fn pick_dialog(
+        &self,
+        ui: &mut Ui,
+        library: &str,
+        rows: &mut [PickRow],
+        filter: &mut String,
+        failed: &[String],
+        todo: &mut Vec<Todo>,
+    ) -> bool {
+        let mut keep = true;
+        ui.heading("Choose Resolve projects");
+        wrap(
+            ui,
+            &format!(
+                "From the library \"{library}\". Each one is saved as a .drp file, with its stills \
+                 and LUTs. Footage isn't included. Save the project you have open in Resolve first."
+            ),
+            DIM,
+        );
+        let words = filter.to_lowercase();
+        let shown = |r: &PickRow| r.project.key.to_lowercase().contains(&words);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(filter)
+                    .hint_text("Filter")
+                    .margin(egui::Margin::symmetric(9, 5))
+                    .desired_width(220.0),
+            );
+            let all = rows.iter().filter(|r| shown(r)).all(|r| r.on);
+            if ui
+                .button(if all { "Untick all" } else { "Tick all" })
+                .clicked()
+            {
+                for r in rows.iter_mut().filter(|r| shown(r)) {
+                    r.on = !all;
+                }
+            }
+        });
+        egui::ScrollArea::vertical()
+            .max_height(340.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for r in rows.iter_mut().filter(|r| shown(r)) {
+                    pick_row(ui, r);
+                }
+            });
+        if !failed.is_empty() {
+            wrap(
+                ui,
+                &format!("These folders couldn't be opened: {}", failed.join(", ")),
+                WARN,
+            );
+        }
+        ui.horizontal(|ui| {
+            let n = rows.iter().filter(|r| r.on).count() as u64;
+            let t = if n == 0 {
+                "Add projects".to_string()
+            } else {
+                format!("Add {}", plural(n, "project", "projects"))
+            };
+            if primary(ui, &t, n > 0).clicked() {
+                let picks = rows
+                    .iter()
+                    .filter(|r| r.on)
+                    .map(|r| resolve::Pick {
+                        key: r.project.key.clone(),
+                        into: r.into.clone(),
+                    })
+                    .collect();
+                todo.push(Todo::Work(Do::Export(library.into(), picks)));
+                keep = false;
+            }
+            if ui.button("Cancel").clicked() {
+                keep = false;
+            }
+        });
+        keep
+    }
+
     /// Writes the label file, after the person named the disk.
     pub(super) fn label_disk(&mut self, vol: &Volume, name: &str, replace: bool) -> Result<()> {
         let id = self.cat.ensure_drive(name)?;
@@ -1322,6 +1455,65 @@ impl App {
         self.say(format!("This disk is now labelled {}", name.trim()));
         Ok(())
     }
+}
+
+/// One Resolve project in the list.
+pub(super) struct PickRow {
+    project: resolve::Project,
+    on: bool,
+    /// Its own project folder, instead of the shared one.
+    into: Option<PathBuf>,
+}
+
+fn pick_row(ui: &mut Ui, r: &mut PickRow) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if r.on {
+                let t = if r.into.is_some() {
+                    "Change…"
+                } else {
+                    "Put in its folder…"
+                };
+                if ui
+                    .add(egui::Button::new(t).small())
+                    .on_hover_text(
+                        "Saves the .drp in 05_resolve inside the project's own folder, and backs \
+                         that whole folder up. Otherwise it goes in resolve_projects.",
+                    )
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title(format!("Choose the project folder for {}", r.project.name))
+                        .pick_folder()
+                    {
+                        r.into = Some(p);
+                    }
+                }
+                if r.into.is_some() && ui.add(egui::Button::new("Shared").small()).clicked() {
+                    r.into = None;
+                }
+            }
+            if r.project.changed > 0 {
+                ui.label(
+                    RichText::new(date_time(r.project.changed))
+                        .small()
+                        .color(DIM),
+                );
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.scope(|ui| {
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, DIM);
+                    ui.checkbox(&mut r.on, &r.project.name);
+                });
+                let about = match &r.into {
+                    Some(p) => format!("goes in {}", p.display()),
+                    None => r.project.folder.clone(),
+                };
+                let c = if r.into.is_some() { ACCENT } else { DIM };
+                ui.add(egui::Label::new(RichText::new(about).small().color(c)).truncate());
+            });
+        });
+    });
 }
 
 fn progress(ui: &mut Ui, j: &Job) {

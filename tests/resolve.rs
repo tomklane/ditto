@@ -45,36 +45,87 @@ fn exporting_and_relinking() {
 
     lib["closed"] = json!(true);
     set(&lib);
-    let e = resolve::export_all(&mut |_| {}, &no).unwrap_err();
+    let e = resolve::list(&no).unwrap_err();
     assert!(e.to_string().contains("External scripting"), "{e}");
     lib["closed"] = json!(false);
     set(&lib);
 
+    // Listing shows everything and exports nothing.
+    let l = resolve::list(&no).unwrap();
+    assert_eq!(l.name, "Local: Database");
+    let keys: Vec<&str> = l.projects.iter().map(|p| p.key.as_str()).collect();
+    assert_eq!(keys.len(), 5);
+    let p = l.projects.iter().find(|p| p.name == "Night Drive").unwrap();
+    assert_eq!((p.folder.as_str(), p.changed), ("Clients/Acme", 7));
+    assert!(!home.join("resolve_projects").exists());
+    let showing = json!(["Clients", "Acme"]);
+    assert_eq!(get()["showing"], showing, "the view was put back");
+
+    let pick = |k: &str, into: Option<&Path>| resolve::Pick {
+        key: k.into(),
+        into: into.map(|p| p.to_path_buf()),
+    };
+    let export = |picks: &[resolve::Pick], add: bool| {
+        resolve::export("Local: Database", picks, add, &mut |_| {}, &no).unwrap()
+    };
+    let shared = resolve::shared_folder();
+    let in_shared = || -> Vec<String> { contents(&shared).into_keys().collect() };
+
+    // Only the chosen ones, each under its own name.
     let mut seen = Vec::new();
-    let r = resolve::export_all(&mut |n| seen.push(n.to_string()), &no).unwrap();
-    assert_eq!((r.exported, r.unchanged), (4, 0));
-    assert_eq!(r.failed, ["Clients/Acme/Bad"]);
-    assert_eq!(seen.len(), 5);
-    let files: Vec<String> = contents(&r.folder).into_keys().collect();
+    let r = resolve::export(
+        "Local: Database",
+        &[pick("a?b", None), pick("Clients/Acme/Night Drive", None)],
+        false,
+        &mut |n| seen.push(n.to_string()),
+        &no,
+    )
+    .unwrap();
+    assert_eq!((r.exported, r.unchanged, r.failed.len()), (2, 0, 0));
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(r.sources, [shared.clone()]);
     assert_eq!(
-        files,
+        in_shared(),
         [
             "Local_ Database/Clients/Acme/Night Drive.drp",
-            "Local_ Database/Harbor.drp",
-            "Local_ Database/a_b.drp",
-            "Local_ Database/a_b_2.drp",
+            "Local_ Database/a_b_2.drp"
         ]
     );
+    assert_eq!(get()["showing"], showing);
+    // Adding keeps earlier choices; starting over doesn't. Unchanged ones aren't exported again.
+    let r = export(&[pick("Harbor", None), pick("a?b", None)], true);
+    assert_eq!((r.exported, r.unchanged), (1, 1));
+    assert_eq!(in_shared().len(), 3);
+    export(&[pick("Harbor", None)], false);
+    assert_eq!(in_shared(), ["Local_ Database/Harbor.drp"]);
+    // Projects that can't be exported or are gone are named.
+    let r = export(&[pick("Clients/Acme/Bad", None), pick("Gone", None)], false);
+    assert_eq!(r.failed, ["Clients/Acme/Bad", "Gone"]);
+    assert!(r.sources.is_empty());
+    // Another library was opened since the list was made.
+    let e = resolve::export("Other", &[pick("Harbor", None)], false, &mut |_| {}, &no).unwrap_err();
+    assert!(e.to_string().contains("Local: Database"), "{e}");
+
+    // Into the project's own folder, never replacing what's there.
+    let own = t.drive("work").join("2024-03_harbor");
+    put(&own, "05_resolve/Harbor.drp", b"an older one");
+    let r = export(&[pick("Harbor", Some(&own))], false);
+    assert_eq!(r.sources, [own.clone()]);
+    let files = contents(&own);
+    assert_eq!(files.len(), 2, "{files:#?}");
     assert_eq!(
-        get()["showing"],
-        json!(["Clients", "Acme"]),
-        "the view was put back"
+        fs::read(own.join("05_resolve/Harbor.drp")).unwrap(),
+        b"an older one"
     );
-    // Only what changed is exported again.
+    // Again, with nothing changed: no third file.
+    export(&[pick("Harbor", Some(&own))], false);
+    assert_eq!(contents(&own), files);
+    // Changed twice on one day: both are kept.
     lib["library"]["projects"]["Harbor"]["changed"] = json!(6);
     set(&lib);
-    let r = resolve::export_all(&mut |_| {}, &no).unwrap();
-    assert_eq!((r.exported, r.unchanged), (1, 3));
+    let r = export(&[pick("Harbor", Some(&own))], false);
+    assert_eq!((r.exported, r.unchanged), (1, 0));
+    assert_eq!(contents(&own).len(), 3);
 
     // Relinking after a reorganize.
     let root = t.drive("Backup19 A").join("2024-03_harbor");

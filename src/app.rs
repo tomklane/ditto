@@ -70,6 +70,12 @@ enum Dialog {
         error: String,
     },
     Erase(Vec<String>),
+    Pick {
+        library: String,
+        rows: Vec<work::PickRow>,
+        filter: String,
+        failed: Vec<String>,
+    },
     Relinked(ditto::resolve::Relinked),
     /// A new signing key: (private, public).
     Key(String, String),
@@ -1834,7 +1840,7 @@ impl App {
             .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18))
             .show(ctx, |ui| {
             ui.set_width(match dlg {
-                Dialog::Report { .. } | Dialog::List(_) => 640.0,
+                Dialog::Report { .. } | Dialog::List(_) | Dialog::Pick { .. } => 640.0,
                 _ => 440.0,
             });
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1983,6 +1989,12 @@ impl App {
                     });
                 }
                 Dialog::Erase(ids) => keep = self.erase_dialog(ui, ids, todo),
+                Dialog::Pick {
+                    library,
+                    rows,
+                    filter,
+                    failed,
+                } => keep = self.pick_dialog(ui, library, rows, filter, failed, todo),
                 Dialog::Relinked(r) => {
                     let bad = r.offline.len() + r.elsewhere.len();
                     ui.heading(if bad == 0 {

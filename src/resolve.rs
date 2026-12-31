@@ -111,40 +111,190 @@ fn run(
             "\"{}\" is open in Resolve. Save it, open a new empty project, then try again. DITTO never closes a project you're working on.",
             v["project"].as_str().unwrap_or("A project")
         ),
+        Some("library") => bail!(
+            "Resolve now has the library \"{}\" open. Press Add Resolve projects again to see its projects",
+            v["library"].as_str().unwrap_or_default()
+        ),
         Some("import") => bail!("Resolve couldn't import that project file"),
         Some(e) => bail!("{e}"),
         None => Ok(v),
     }
 }
 
+/// A project in the library that's open in Resolve.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Project {
+    /// Its folders and name, which is what tells it apart.
+    pub key: String,
+    pub name: String,
+    pub folder: String,
+    /// When it was last saved, or 0 if Resolve doesn't say.
+    pub changed: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Library {
+    pub name: String,
+    pub projects: Vec<Project>,
+    /// Folders that couldn't be opened.
+    pub failed: Vec<String>,
+}
+
+/// Lists the projects in the library that's open in Resolve. Nothing is opened or exported.
+pub fn list(cancel: &AtomicBool) -> Result<Library> {
+    let v = run(
+        EXPORT,
+        "resolve_list",
+        &json!({ "to": "", "index": "" }),
+        &mut |_| {},
+        cancel,
+    )?;
+    Ok(Library {
+        name: v["library"].as_str().unwrap_or_default().into(),
+        failed: strings(&v["failed"]),
+        projects: v["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|p| Project {
+                key: p["key"].as_str().unwrap_or_default().into(),
+                name: p["name"].as_str().unwrap_or_default().into(),
+                folder: p["folder"].as_str().unwrap_or_default().into(),
+                changed: p["changed"].as_i64().unwrap_or(0),
+            })
+            .collect(),
+    })
+}
+
+/// A project to export, and the project folder it belongs in. Without one it goes in the shared
+/// `resolve_projects` folder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pick {
+    pub key: String,
+    pub into: Option<PathBuf>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Exported {
     pub library: String,
-    /// Holds one folder per project library.
-    pub folder: PathBuf,
+    /// What to back up: the shared folder, and project folders that got a project file.
+    pub sources: Vec<PathBuf>,
     pub exported: u64,
     pub unchanged: u64,
     pub failed: Vec<String>,
 }
 
-/// Exports every project in the library that's open in Resolve. Projects that haven't changed
-/// since the last export are skipped.
-pub fn export_all(now: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<Exported> {
-    let to = crate::util::data_dir().join(FOLDER);
+/// The shared folder holds only the projects chosen for the next backup.
+pub fn shared_folder() -> PathBuf {
+    crate::util::data_dir().join("resolve_chosen").join(FOLDER)
+}
+
+/// Exports the chosen projects as .drp files and puts each one where it belongs. Projects that
+/// haven't changed since they were last exported aren't exported again. With `add`, projects
+/// chosen earlier stay in the shared folder.
+pub fn export(
+    library: &str,
+    picks: &[Pick],
+    add: bool,
+    now: &mut dyn FnMut(&str),
+    cancel: &AtomicBool,
+) -> Result<Exported> {
+    let data = crate::util::data_dir();
+    let kept = data.join(FOLDER);
+    let only: Vec<&str> = picks.iter().map(|p| p.key.as_str()).collect();
     let v = run(
         EXPORT,
         "resolve_export",
-        &json!({ "to": to, "index": crate::util::data_dir().join("resolve_index") }),
+        &json!({ "to": kept, "index": data.join("resolve_index"), "library": library,
+            "only": only }),
         now,
         cancel,
     )?;
-    Ok(Exported {
+    let mut out = Exported {
         library: v["library"].as_str().unwrap_or_default().into(),
-        folder: to,
         exported: v["exported"].as_u64().unwrap_or(0),
         unchanged: v["unchanged"].as_u64().unwrap_or(0),
         failed: strings(&v["failed"]),
-    })
+        sources: vec![],
+    };
+    let shared = shared_folder();
+    if !add && shared.exists() {
+        // DITTO's own copies of project files, made for an earlier backup.
+        std::fs::remove_dir_all(&shared)?;
+    }
+    for p in picks {
+        let Some(file) = v["files"][&p.key].as_str().map(PathBuf::from) else {
+            continue;
+        };
+        let (dir, source) = match &p.into {
+            Some(f) => (f.join("05_resolve"), f.clone()),
+            None => {
+                let rel = file.strip_prefix(&kept).context("Exported somewhere odd")?;
+                (
+                    shared.join(rel.parent().unwrap_or(Path::new(""))),
+                    shared.clone(),
+                )
+            }
+        };
+        match place(&file, &dir, p.into.is_none()) {
+            Ok(_) => {
+                if !out.sources.contains(&source) {
+                    out.sources.push(source);
+                }
+            }
+            Err(e) => out.failed.push(format!("{} ({e:#})", p.key)),
+        }
+    }
+    Ok(out)
+}
+
+/// Copies a project file into a folder and compares it. In a project folder nothing is ever
+/// replaced: if a different file has that name, the new one gets the date added to its name.
+fn place(file: &Path, dir: &Path, replace: bool) -> Result<PathBuf> {
+    let data = std::fs::read(file)?;
+    std::fs::create_dir_all(dir).with_context(|| format!("Can't create {}", dir.display()))?;
+    let name = file.file_name().context("No name")?;
+    let mut to = dir.join(name);
+    if replace {
+        let _ = std::fs::remove_file(&to);
+    }
+    let stem = file
+        .file_stem()
+        .context("No name")?
+        .to_string_lossy()
+        .into_owned();
+    let stamp = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let mut n = 1;
+    while let Ok(m) = std::fs::symlink_metadata(&to) {
+        if m.is_file() && std::fs::read(&to)? == data {
+            return Ok(to);
+        }
+        to = dir.join(if n == 1 {
+            format!("{stem}_{stamp}.drp")
+        } else {
+            format!("{stem}_{stamp}_{n}.drp")
+        });
+        n += 1;
+    }
+    // Fails if something took the name meanwhile, and then there's nothing of ours to clean up.
+    let mut f = disk::create_new(&to)?;
+    let r = (|| -> Result<()> {
+        use std::io::Write;
+        f.write_all(&data)?;
+        // The same date as the export, so an unchanged project isn't copied again.
+        f.set_modified(std::fs::metadata(file)?.modified()?)?;
+        f.sync_all()?;
+        if std::fs::read(&to)? != data {
+            bail!("The copy didn't match");
+        }
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&to);
+        return Err(e);
+    }
+    Ok(to)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

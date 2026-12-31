@@ -6,7 +6,7 @@ use crate::delete::{Erased, Verdict};
 use crate::disk::{read_label, Awake, Buf};
 use crate::fingerprint;
 use crate::reorg::Moved;
-use crate::resolve::{Exported, Relinked};
+use crate::resolve::{Exported, Library, Relinked};
 use crate::scan::{self, join, Progress};
 use crate::util::now;
 use crate::volumes::Volume;
@@ -28,6 +28,7 @@ pub enum Kind {
     Erase,
     Reorganize,
     Undo,
+    ListResolve,
     ExportResolve,
     Relink,
 }
@@ -53,6 +54,7 @@ impl Kind {
             Kind::Erase => "Erasing",
             Kind::Reorganize => "Reorganizing",
             Kind::Undo => "Undoing",
+            Kind::ListResolve => "Asking Resolve for",
             Kind::ExportResolve => "Exporting",
             Kind::Relink => "Relinking",
         }
@@ -86,6 +88,7 @@ pub enum Outcome {
     PutBack(PathBuf),
     Erased(Erased),
     Moved(Moved),
+    Listed(Library),
     Exported(Exported),
     Relinked(Relinked),
     Stopped,
