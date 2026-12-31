@@ -26,6 +26,8 @@ pub enum Kind {
     Hold,
     /// Listing a folder before its copy is sorted.
     Look,
+    /// Sorting a folder where it is.
+    Sort,
     PutBack,
     Erase,
     Reorganize,
@@ -40,7 +42,13 @@ impl Kind {
     pub fn changes_files(self) -> bool {
         matches!(
             self,
-            Kind::Backup | Kind::Hold | Kind::PutBack | Kind::Erase | Kind::Reorganize | Kind::Undo
+            Kind::Sort
+                | Kind::Backup
+                | Kind::Hold
+                | Kind::PutBack
+                | Kind::Erase
+                | Kind::Reorganize
+                | Kind::Undo
         )
     }
 
@@ -54,6 +62,7 @@ impl Kind {
             Kind::Hold => "Moving to Ready to delete:",
             Kind::PutBack => "Putting back",
             Kind::Erase => "Erasing",
+            Kind::Sort => "Sorting",
             Kind::Reorganize => "Reorganizing",
             Kind::Undo => "Undoing",
             Kind::ListResolve => "Asking Resolve for",
@@ -87,8 +96,11 @@ pub enum Outcome {
     BackedUp(Report),
     Reviewed(Vec<Verdict>),
     Held(Vec<Verdict>),
-    /// A suggested layout: (source, its own small index, drive in it, plan).
-    Looked(PathBuf, PathBuf, i64, Plan),
+    /// A suggested layout: (source, its own small index, drive in it, plan, sort it in place).
+    Looked(PathBuf, PathBuf, i64, Plan, bool),
+    /// Sorted where it was, and now here.
+    Sorted(PathBuf),
+    Unsorted(PathBuf),
     PutBack(PathBuf),
     Erased(Erased),
     Moved(Moved),

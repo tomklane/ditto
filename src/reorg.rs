@@ -611,10 +611,15 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
 }
 
 /// A loose frame sequence is one item in the index and many files on the disk.
-type Frames = HashMap<String, Vec<String>>;
+pub(crate) type Frames = HashMap<String, Vec<String>>;
 
 /// The frames of every moved item that is a sequence. `new` looks where the items are now.
-fn frames_of(cat: &Catalog, drive: i64, list: &[(String, String)], new: bool) -> Result<Frames> {
+pub(crate) fn frames_of(
+    cat: &Catalog,
+    drive: i64,
+    list: &[(String, String)],
+    new: bool,
+) -> Result<Frames> {
     let mut out = Frames::new();
     for (a, b) in list {
         let at = if new { b } else { a };
@@ -639,7 +644,7 @@ fn beside(path: &str, name: &str) -> String {
 }
 
 /// Is an item there? For a sequence, any of its frames.
-fn there(vol: &Volume, path: &str, frames: Option<&Vec<String>>) -> bool {
+pub(crate) fn there(vol: &Volume, path: &str, frames: Option<&Vec<String>>) -> bool {
     let is = |p: &str| fs::symlink_metadata(vol.mount.join(p)).is_ok();
     match frames {
         None => is(path),
@@ -648,7 +653,12 @@ fn there(vol: &Volume, path: &str, frames: Option<&Vec<String>>) -> bool {
 }
 
 /// Moves one item, or every frame of a sequence. If a frame fails, the ones before it go back.
-fn shift(vol: &Volume, from: &str, to: &str, frames: Option<&Vec<String>>) -> Result<()> {
+pub(crate) fn shift(
+    vol: &Volume,
+    from: &str,
+    to: &str,
+    frames: Option<&Vec<String>>,
+) -> Result<()> {
     let up = |p: &str| {
         p.rsplit_once('/')
             .map(|x| x.0.to_string())
@@ -656,7 +666,16 @@ fn shift(vol: &Volume, from: &str, to: &str, frames: Option<&Vec<String>>) -> Re
     };
     fs::create_dir_all(vol.mount.join(up(to)))?;
     let Some(v) = frames else {
-        return disk::move_new(&vol.mount.join(from), &vol.mount.join(to));
+        disk::move_new(&vol.mount.join(from), &vol.mount.join(to))?;
+        // Finder's notes about a file stay beside it. Losing track of them does no harm.
+        let note = |p: &str| {
+            let name = p.rsplit('/').next().unwrap_or(p);
+            vol.mount.join(beside(p, &format!("._{name}")))
+        };
+        if fs::symlink_metadata(note(from)).is_ok_and(|m| m.is_file()) {
+            let _ = disk::move_new(&note(from), &note(to));
+        }
+        return Ok(());
     };
     let mut done: Vec<&String> = Vec::new();
     for n in v {
@@ -920,7 +939,7 @@ pub fn apply(
     )
 }
 
-fn matches_index(cat: &Catalog, drive: i64, vol: &Volume, project: &str) -> Result<()> {
+pub(crate) fn matches_index(cat: &Catalog, drive: i64, vol: &Volume, project: &str) -> Result<()> {
     let s = scan::scan(
         &vol.mount.join(project),
         &Progress::default(),
@@ -954,7 +973,7 @@ fn matches_index(cat: &Catalog, drive: i64, vol: &Volume, project: &str) -> Resu
     Ok(())
 }
 
-fn move_all(
+pub(crate) fn move_all(
     cat: &mut Catalog,
     id: &str,
     drive: i64,
@@ -999,7 +1018,7 @@ fn move_all(
 
 /// Removes the folders that things were moved out of, once they're empty. The system's own
 /// leftovers don't count.
-fn tidy(vol: &Volume, project: &str, list: &[(String, String)]) {
+pub(crate) fn tidy(vol: &Volume, project: &str, list: &[(String, String)]) {
     let mut dirs: HashSet<&str> = HashSet::new();
     for (old, _) in list {
         let mut at = old.as_str();
@@ -1032,7 +1051,7 @@ fn tidy(vol: &Volume, project: &str, list: &[(String, String)]) {
     }
 }
 
-fn remove_empty_new(vol: &Volume, list: &[(String, String)]) {
+pub(crate) fn remove_empty_new(vol: &Volume, list: &[(String, String)]) {
     let mut dirs: HashSet<&str> = HashSet::new();
     for (_, n) in list {
         let mut at = n.as_str();

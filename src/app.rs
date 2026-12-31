@@ -33,6 +33,7 @@ enum View {
     Projects,
     Duplicates,
     Search,
+    Sort,
     Backup,
     Delete,
     Reorganize,
@@ -233,6 +234,8 @@ impl App {
         match std::env::var("DITTO_VIEW").as_deref() {
             Ok("projects") => app.show(View::Projects),
             Ok("duplicates") => app.show(View::Duplicates),
+            Ok("sort") => app.show(View::Sort),
+            Ok(p) if p.starts_with("sort:") => app.do_work(Do::SortHere(p[5..].into())),
             Ok("backup") => app.show(View::Backup),
             Ok("delete") => app.show(View::Delete),
             Ok("settings") => app.dialog = Some(Dialog::Settings),
@@ -799,6 +802,7 @@ impl App {
                 (View::Drives, "Drives"),
                 (View::Projects, "Projects"),
                 (View::Duplicates, "Duplicates"),
+                (View::Sort, "Sort"),
                 (View::Backup, "Back up"),
                 (View::Delete, "Delete"),
             ] {
@@ -2565,6 +2569,7 @@ impl eframe::App for App {
                 View::Projects => self.projects_view(ui, &mut todo),
                 View::Duplicates => self.duplicates_view(ui, &mut todo),
                 View::Search => self.search_view(ui, &mut todo),
+                View::Sort => self.sort_view(ui, &mut todo),
                 View::Backup => self.backup_view(ui, &mut todo),
                 View::Delete => self.delete_view(ui, &mut todo),
                 View::Reorganize => self.reorg_view(ui, &mut todo),

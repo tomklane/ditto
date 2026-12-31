@@ -35,6 +35,8 @@ The warnings appear because the app isn't signed with a paid Apple or Microsoft 
 
 Nothing on a backup drive is written over. If a file there is different, the earlier one moves to `_older_versions`. If a drive fills up or is unplugged, the other one carries on, and the next backup picks up where it stopped.
 
+**Sort** tidies a messy folder where it is, such as a download, before you back it up. Files are only moved on the same drive, never renamed or deleted, and **Undo** puts them back. It doesn't run on backup drives, whole drives or system folders.
+
 **Sort the copy** puts a backup in the standard folders while it's copied. The original stays exactly as it is, so this works even when you only have one copy.
 
 **Add Resolve projects** lists the projects in the library that's open in DaVinci Resolve Studio 21.1 or later, so you can choose which to back up. Each one is saved as a `.drp` file, with its stills and LUTs but without footage. It goes in `resolve_projects` on the backup drive, or in `05_resolve` inside the project's own folder if you choose one. In Resolve, set **Preferences > System > General > External scripting using** to **Local**.

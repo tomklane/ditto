@@ -6,6 +6,7 @@ use ditto::delete::{self, Erased, Held, Verdict};
 use ditto::jobs::Work;
 use ditto::mcp::{self, Suggestion};
 use ditto::reorg::{self, Plan};
+use ditto::sort::{self, Around, Sorted};
 use ditto::{resolve, safety};
 use std::collections::{HashMap, HashSet};
 
@@ -15,6 +16,8 @@ pub(super) struct State {
     pub sources: Vec<PathBuf>,
     /// Sources whose copy gets a new layout.
     pub sorted: HashMap<PathBuf, SortPlan>,
+    /// Folders sorted where they are, which can be undone.
+    pub in_place: Vec<Sorted>,
     pub targets: HashSet<i64>,
     pub report: Option<Report>,
     pub runs: Vec<Run>,
@@ -43,6 +46,8 @@ pub(super) struct Reorg {
     db: PathBuf,
     /// Only the copy of this folder is sorted.
     copying: Option<PathBuf>,
+    /// This folder itself is sorted, where it is.
+    here: Option<PathBuf>,
     pub plan: Plan,
     moves: Result<Vec<(String, String)>, String>,
     /// Each drive with this project: (drive, name, state).
@@ -80,6 +85,12 @@ pub(super) enum Do {
     UseSort,
     /// Copy it with the folders it has.
     KeepLayout(PathBuf),
+    ChooseSort,
+    /// Suggest how to sort this folder where it is.
+    SortHere(PathBuf),
+    MoveHere,
+    UndoSort(String),
+    ForgetSort(String),
     AddItem(PathBuf),
     RemoveItem(usize),
     ChooseItems(bool),
@@ -205,6 +216,7 @@ impl App {
 
     pub(super) fn reload_work(&mut self) {
         self.work.runs = self.cat.runs(30).unwrap_or_default();
+        self.work.in_place = sort::list(self.cat.path());
         self.work.holds = self.cat.holds().unwrap_or_default();
         self.work.suggestions = mcp::suggestions(self.cat.path());
         self.refresh_reorg(true);
@@ -292,7 +304,7 @@ impl App {
             Do::BackUp => self.back_up(),
             Do::Sort(source) => {
                 if let Some(s) = self.work.sorted.get(&source).cloned() {
-                    self.show_sort(source, s);
+                    self.show_sort(source, s, false);
                     return;
                 }
                 let db = sorting_dir().join(format!("{}.db", ditto::disk::new_id()));
@@ -302,8 +314,71 @@ impl App {
                         std::fs::create_dir_all(d)?;
                     }
                     let (drive, plan) = reorg::look(&source, &db, &w.cancel)?;
-                    Ok(Outcome::Looked(source, db, drive, plan))
+                    Ok(Outcome::Looked(source, db, drive, plan, false))
                 });
+            }
+            Do::ChooseSort => {
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_title("Choose the folder to sort")
+                    .pick_folder()
+                {
+                    self.do_work(Do::SortHere(p));
+                }
+            }
+            Do::SortHere(source) => {
+                self.view = View::Sort;
+                let db = sorting_dir().join(format!("{}.db", ditto::disk::new_id()));
+                let name = source.display().to_string();
+                let (cat, drives, mounts) = self.around();
+                let on = self.mounts_of(&source);
+                self.begin(Kind::Look, name, on, vec![], move |w| {
+                    let home = sort::home();
+                    let around = Around {
+                        drives: &drives,
+                        mounts: &mounts,
+                        home: home.as_deref(),
+                    };
+                    if let Some(why) = sort::refused(&cat, &source, &around)? {
+                        anyhow::bail!("{why}");
+                    }
+                    if let Some(d) = db.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    let (drive, plan) = reorg::look(&source, &db, &w.cancel)?;
+                    Ok(Outcome::Looked(source, db, drive, plan, true))
+                });
+            }
+            Do::MoveHere => {
+                let Some(r) = &self.work.reorg else { return };
+                let Some(source) = r.here.clone() else { return };
+                let (db, drive, plan) = (r.db.clone(), r.drive, r.plan.clone());
+                let (cat, drives, mounts) = self.around();
+                let on = self.mounts_of(&source);
+                self.begin(Kind::Sort, plan.project.clone(), on, vec![], move |w| {
+                    let home = sort::home();
+                    let around = Around {
+                        drives: &drives,
+                        mounts: &mounts,
+                        home: home.as_deref(),
+                    };
+                    let s = sort::apply(&cat, &source, &db, drive, &plan, &around, &w.progress)?;
+                    Ok(Outcome::Sorted(s.folder()))
+                });
+            }
+            Do::UndoSort(id) => {
+                let Some(s) = self.work.in_place.iter().find(|s| s.id == id) else {
+                    return;
+                };
+                let (name, on) = (s.plan.new_name.clone(), self.mounts_of(&s.folder()));
+                let (cat, drives, _) = self.around();
+                self.begin(Kind::Sort, name, on, vec![], move |w| {
+                    let p = sort::undo(&cat, &id, &drives, &w.progress)?;
+                    Ok(Outcome::Unsorted(p))
+                });
+            }
+            Do::ForgetSort(id) => {
+                sort::forget(self.cat.path(), &id);
+                self.work.in_place = sort::list(self.cat.path());
             }
             Do::UseSort => {
                 if let Some(r) = self.work.reorg.take() {
@@ -537,6 +612,24 @@ impl App {
         }
     }
 
+    /// What a job needs to tell which folders are off limits.
+    #[allow(clippy::type_complexity)]
+    fn around(&self) -> (PathBuf, Vec<(i64, Volume)>, Vec<PathBuf>) {
+        let mounts = self.mounted().into_iter().map(|v| v.mount).collect();
+        (self.cat.path().to_owned(), self.plugged(), mounts)
+    }
+
+    /// The drive a folder is on, so nothing else changes it at the same time.
+    fn mounts_of(&self, p: &Path) -> Vec<PathBuf> {
+        self.mounted()
+            .into_iter()
+            .map(|v| v.mount)
+            .filter(|m| p.starts_with(m))
+            .max_by_key(|m| m.components().count())
+            .into_iter()
+            .collect()
+    }
+
     pub(super) fn drive_name(&self, id: i64) -> String {
         self.drives
             .iter()
@@ -584,13 +677,13 @@ impl App {
                 self.work.verdicts = v.clone();
                 return None;
             }
-            Outcome::Looked(source, db, drive, plan) => {
+            Outcome::Looked(source, db, drive, plan, here) => {
                 let s = SortPlan {
                     db: db.clone(),
                     drive: *drive,
                     plan: plan.clone(),
                 };
-                self.show_sort(source.clone(), s);
+                self.show_sort(source.clone(), s, *here);
                 return None;
             }
             Outcome::Held(v) => {
@@ -604,6 +697,12 @@ impl App {
                     GOOD,
                 )
             }
+            Outcome::Sorted(p) => {
+                self.work.reorg = None;
+                self.view = View::Sort;
+                (format!("Sorted. It's now at {}", p.display()), GOOD)
+            }
+            Outcome::Unsorted(p) => (format!("Back as it was, at {}", p.display()), GOOD),
             Outcome::PutBack(p) => (format!("Put back at {}", p.display()), GOOD),
             Outcome::Erased(Erased {
                 files,
@@ -820,6 +919,84 @@ impl App {
                 }
             });
         }
+    }
+
+    pub(super) fn sort_view(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
+        title(
+            ui,
+            "Sort",
+            "Tidies a messy folder where it is, before you back it up",
+        );
+        let busy = self.changing() || self.running(Kind::Look);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                card(ui, |ui| {
+                    wrap(
+                        ui,
+                        "Choose a download or any other messy project folder. DITTO suggests \
+                         where everything goes, and nothing moves until you say so. No file is \
+                         renamed or deleted.",
+                        DIM,
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary(ui, "Choose a folder…", !busy).clicked() {
+                            todo.push(Todo::Work(Do::ChooseSort));
+                        }
+                        if self.running(Kind::Look) || self.running(Kind::Sort) {
+                            ui.spinner();
+                        }
+                    });
+                });
+                if self.work.in_place.is_empty() {
+                    return;
+                }
+                card(ui, |ui| {
+                    ui.label(strong("Sorted folders"));
+                    ui.add_space(4.0);
+                    for s in &self.work.in_place {
+                        let folder = s.folder();
+                        let here = folder.is_dir();
+                        ui.horizontal(|ui| {
+                            icon(ui, DIR, ACCENT);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .small_button("Hide")
+                                    .on_hover_text(
+                                        "Takes it off this list. The folder stays sorted, and \
+                                         can't be undone after this.",
+                                    )
+                                    .clicked()
+                                {
+                                    todo.push(Todo::Work(Do::ForgetSort(s.id.clone())));
+                                }
+                                let on = here && !busy;
+                                if ui
+                                    .add_enabled(on, egui::Button::new("Undo").small())
+                                    .clicked()
+                                {
+                                    todo.push(Todo::Work(Do::UndoSort(s.id.clone())));
+                                }
+                                if ui
+                                    .add_enabled(on, egui::Button::new("Back up").small())
+                                    .clicked()
+                                {
+                                    todo.push(Todo::Work(Do::AddSource(folder.clone())));
+                                }
+                                if !here {
+                                    ui.label(RichText::new("Not found").small().color(DIM));
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(folder.display().to_string()).truncate(),
+                                    );
+                                });
+                            });
+                        });
+                    }
+                });
+            });
     }
 
     pub(super) fn backup_view(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
@@ -1236,6 +1413,7 @@ impl App {
                     drive,
                     db: self.cat.path().to_owned(),
                     copying: None,
+                    here: None,
                     plan,
                     started,
                     moves: Ok(vec![]),
@@ -1250,12 +1428,13 @@ impl App {
         }
     }
 
-    fn show_sort(&mut self, source: PathBuf, s: SortPlan) {
+    fn show_sort(&mut self, source: PathBuf, s: SortPlan, here: bool) {
         self.work.reorg = Some(Reorg {
             id: ditto::disk::new_id(),
             drive: s.drive,
             db: s.db,
-            copying: Some(source),
+            copying: (!here).then(|| source.clone()),
+            here: here.then_some(source),
             plan: s.plan,
             started: false,
             moves: Ok(vec![]),
@@ -1276,7 +1455,7 @@ impl App {
         r.no += 1;
         r.looking = true;
         // A copy has no drives to look at.
-        let all = all && r.copying.is_none();
+        let all = all && r.copying.is_none() && r.here.is_none();
         let (no, id, drive, plan) = (r.no, r.id.clone(), r.drive, r.plan.clone());
         let (tx, ctx, path) = (self.tx.clone(), self.ctx.clone(), r.db.clone());
         std::thread::spawn(move || {
@@ -1348,6 +1527,12 @@ impl App {
                 "Sort the copy",
                 "The backup goes in the standard folders. The original isn't changed",
             );
+        } else if r.here.is_some() {
+            title(
+                ui,
+                "Sort",
+                "Moves everything into the standard folders. File names never change",
+            );
         } else {
             title(
                 ui,
@@ -1383,6 +1568,22 @@ impl App {
                         if ui.button("Copy it as it is").clicked() {
                             todo.push(Todo::Work(Do::KeepLayout(source)));
                         }
+                    });
+                    ui.add_space(10.0);
+                } else if r.here.is_some() {
+                    ui.horizontal(|ui| {
+                        let ok =
+                            open && !r.looking && r.moves.as_ref().is_ok_and(|m| !m.is_empty());
+                        if primary(ui, "Move the files", ok).clicked() {
+                            todo.push(Todo::Work(Do::MoveHere));
+                        }
+                        ui.label(
+                            RichText::new(
+                                "You can undo this. If a Resolve project already uses these \
+                                 files, you'll have to relink it.",
+                            )
+                            .color(DIM),
+                        );
                     });
                     ui.add_space(10.0);
                 } else {
