@@ -1,0 +1,90 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # The engine is tested on every system it ships on, because drives behave differently on each.
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - name: Build for Apple Silicon and Intel
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+      - name: Make the app
+        run: |
+          APP="dist/DITTO.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          lipo -create -output "$APP/Contents/MacOS/ditto" \
+            target/aarch64-apple-darwin/release/ditto \
+            target/x86_64-apple-darwin/release/ditto
+          cp packaging/macos/DITTO.icns "$APP/Contents/Resources/"
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          sed "s/__VERSION__/$VERSION/" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          codesign --force --deep --sign - "$APP"
+          "$APP/Contents/MacOS/ditto" --version
+          cd dist && /usr/bin/ditto -c -k --keepParent DITTO.app DITTO-Mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DITTO-Mac
+          path: dist/DITTO-Mac.zip
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release
+      - run: cargo build --release
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/ditto.exe dist/DITTO.exe
+          Compress-Archive -Path dist/DITTO.exe -DestinationPath dist/DITTO-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DITTO-Windows
+          path: dist/DITTO-Windows.zip
+
+  # Tagging a version publishes it. Both systems must pass first, and both downloads appear together,
+  # so the in-app updater never sees half a release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} doesn't match version ${VERSION} in Cargo.toml."
+            exit 1
+          fi
+          test -s "docs/releases/v${VERSION}.md"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/DITTO-Mac.zip
+            dist/DITTO-Windows.zip
+          body_path: docs/releases/${{ github.ref_name }}.md
+          fail_on_unmatched_files: true

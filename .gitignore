@@ -1,0 +1,9 @@
+/target
+/dist
+.DS_Store
+# Never commit anyone's index or backup list.
+*.db
+*.db-wal
+*.db-shm
+*.csv
+*.xlsx

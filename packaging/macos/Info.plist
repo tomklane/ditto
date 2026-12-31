@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>DITTO</string>
+  <key>CFBundleDisplayName</key><string>DITTO</string>
+  <key>CFBundleIdentifier</key><string>com.tomklane.ditto</string>
+  <key>CFBundleExecutable</key><string>ditto</string>
+  <key>CFBundleIconFile</key><string>DITTO</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>__VERSION__</string>
+  <key>CFBundleVersion</key><string>__VERSION__</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSApplicationCategoryType</key><string>public.app-category.video</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>DITTO reads your drives to index what's on them. It doesn't change them.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>DITTO reads network folders you choose to index them. It doesn't change them.</string>
+</dict>
+</plist>
