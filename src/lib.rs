@@ -5,6 +5,7 @@
 
 pub mod backup;
 pub mod catalog;
+pub mod delete;
 pub mod disk;
 pub mod fingerprint;
 pub mod jobs;

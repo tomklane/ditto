@@ -233,8 +233,9 @@ const UPGRADE_2: &str = "
         drives TEXT NOT NULL, files INTEGER NOT NULL, size INTEGER NOT NULL,
         problems INTEGER NOT NULL);
     CREATE TABLE holds(
-        id TEXT PRIMARY KEY, at INTEGER NOT NULL, root TEXT NOT NULL, original TEXT NOT NULL,
-        held TEXT NOT NULL, size INTEGER NOT NULL, files INTEGER NOT NULL);
+        id TEXT PRIMARY KEY, at INTEGER NOT NULL, drive INTEGER NOT NULL, base TEXT NOT NULL,
+        original TEXT NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL,
+        files INTEGER NOT NULL);
     CREATE TABLE moves(
         id INTEGER PRIMARY KEY, reorg TEXT NOT NULL, drive INTEGER NOT NULL, at INTEGER NOT NULL,
         old TEXT NOT NULL, new TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0);
