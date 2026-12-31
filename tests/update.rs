@@ -55,13 +55,19 @@ fn replaces_a_mac_app_bundle_whole() {
             .mode();
         assert_eq!(m & 0o111, 0o111, "executable bit kept");
     }
-    // Nothing left behind.
-    let leftovers: Vec<_> = fs::read_dir(&d)
+    // Nothing left behind, except that Windows keeps the old version until the next launch
+    // because it can't delete a program that is running.
+    let mut left: Vec<String> = fs::read_dir(&d)
         .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name())
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+    left.sort();
+    let expected: &[&str] = if cfg!(windows) {
+        &[".DITTO.app.old", "DITTO.app"]
+    } else {
+        &["DITTO.app"]
+    };
+    assert_eq!(left, expected);
 }
 
 #[test]
