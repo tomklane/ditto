@@ -1,6 +1,7 @@
 //! Long-running work, off the window's thread.
 
 use crate::catalog::{Catalog, Changes, Hash};
+use crate::disk::Buf;
 use crate::fingerprint;
 use crate::scan::{self, join, Progress};
 use crate::volumes::Volume;
@@ -137,7 +138,7 @@ pub fn run_fingerprint(
     let mut cat = Catalog::open(catalog)?;
     let todo = cat.without_fingerprint(drive)?;
     total.store(todo.iter().map(|t| t.size).sum(), Ordering::Relaxed);
-    let mut buf = vec![0u8; 4 << 20];
+    let mut buf = Buf::new(4 << 20);
     let mut ready: Vec<(i64, Hash)> = Vec::new();
     let mut problems: Vec<(String, String)> = Vec::new();
     let mut saved = Instant::now();

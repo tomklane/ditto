@@ -1,9 +1,10 @@
 //! DITTO: Drive Index, Transfer, Tracking and Organizer.
 //!
-//! This version only ever reads from the drives it indexes. Everything it stores goes in its
-//! own catalog on the computer.
+//! Indexing and searching only ever read. Copying, deleting and reorganizing live in their own
+//! modules, and each one refuses to run unless its safety rules hold.
 
 pub mod catalog;
+pub mod disk;
 pub mod fingerprint;
 pub mod jobs;
 pub mod scan;

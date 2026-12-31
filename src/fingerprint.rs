@@ -1,8 +1,8 @@
 //! Fingerprints: an XXH128 checksum of a file's whole contents.
 
+use crate::disk::{self, Buf};
 use crate::scan::{Seq, SEQUENCE};
 use anyhow::{bail, Context, Result};
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,18 +10,21 @@ use xxhash_rust::xxh3::Xxh3;
 
 pub type Hash = [u8; 16];
 
-/// Reads one file from start to end. Opens it read-only.
+/// Reads one file from start to end, from the disk itself. Opens it read-only.
 pub fn file(
     path: &Path,
     expected: Option<u64>,
-    buf: &mut [u8],
+    buf: &mut Buf,
     cancel: &AtomicBool,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<Hash> {
-    let mut f = File::open(path)?;
+    let mut f = disk::open_uncached(path)?;
+    let len = f.metadata()?.len();
     let mut h = Xxh3::new();
     let mut total = 0u64;
-    loop {
+    // Uncached reads have to start on a sector boundary, so this stops at the known length
+    // instead of asking for more after the last, partly filled block.
+    while total < len {
         if cancel.load(Ordering::Relaxed) {
             bail!("Stopped");
         }
@@ -33,12 +36,24 @@ pub fn file(
         total += n as u64;
         on_bytes(n as u64);
     }
-    if let Some(want) = expected {
-        if want != total {
-            bail!("Changed since the last scan. Scan the drive again.");
-        }
+    if total != len || f.metadata()?.len() != len || expected.is_some_and(|want| want != total) {
+        bail!("Changed since the last scan. Scan the drive again.");
     }
     Ok(h.digest128().to_be_bytes())
+}
+
+/// Combines the frames of a sequence, in order of frame number.
+#[derive(Default)]
+pub struct Frames(Xxh3);
+
+impl Frames {
+    pub fn add(&mut self, n: u64, hash: &Hash) {
+        self.0.update(&n.to_le_bytes());
+        self.0.update(hash);
+    }
+    pub fn finish(&self) -> Hash {
+        self.0.digest128().to_be_bytes()
+    }
 }
 
 /// A file, or a whole frame sequence (the fingerprint covers every frame's number and contents).
@@ -53,7 +68,7 @@ pub struct Item<'a> {
 pub fn item(
     folder: &Path,
     it: &Item,
-    buf: &mut [u8],
+    buf: &mut Buf,
     cancel: &AtomicBool,
     on_bytes: &mut dyn FnMut(u64),
 ) -> Result<Hash> {
@@ -61,7 +76,7 @@ pub fn item(
         return file(&folder.join(it.shown), Some(it.size), buf, cancel, on_bytes);
     }
     let seq = it.seq.context("Not a sequence")?;
-    let mut h = Xxh3::new();
+    let mut h = Frames::default();
     let (mut frames, mut bytes) = (0u64, 0u64);
     for n in seq.first..=seq.last {
         let name = seq.frame_name(it.shown, n).context("Bad sequence name")?;
@@ -74,11 +89,10 @@ pub fn item(
         let one = file(&p, Some(size), buf, cancel, on_bytes)?;
         frames += 1;
         bytes += size;
-        h.update(&n.to_le_bytes());
-        h.update(&one);
+        h.add(n, &one);
     }
     if frames != it.files || bytes != it.size {
         bail!("Frames changed since the last scan. Scan the drive again.");
     }
-    Ok(h.digest128().to_be_bytes())
+    Ok(h.finish())
 }
