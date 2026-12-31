@@ -142,8 +142,8 @@ mod tests {
 
     #[test]
     fn keys() {
-        assert_eq!(name_key("notre_dame"), name_key("NotreDame"));
-        assert_ne!(name_key("clawfoot"), name_key("clawfoot_ep2"));
+        assert_eq!(name_key("paper_moon"), name_key("PaperMoon"));
+        assert_ne!(name_key("lanternfish"), name_key("lanternfish_ep2"));
         assert_eq!(name_key("??"), "??");
         assert_eq!(pair_key("Backup07 A"), pair_key("Backup07 B"));
         assert_ne!(pair_key("Backup07 A"), pair_key("Backup08 A"));
