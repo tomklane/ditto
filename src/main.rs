@@ -19,6 +19,7 @@ Run it with no arguments to open the app. Command line:
   ditto --fingerprint <folder or drive> --name <name>
   ditto --search <words>
   ditto --drives
+  ditto --mcp                                       let Claude ask about the archive
   ditto --version
 ";
 
@@ -58,6 +59,26 @@ fn main() {
     }
 }
 
+/// Signs a release with the key in DITTO_SIGNING_KEY. Used when a version is built.
+fn sign(zip: &std::path::Path) -> Result<()> {
+    use anyhow::Context;
+    use sha2::Digest;
+    let key = std::env::var("DITTO_SIGNING_KEY").context("DITTO_SIGNING_KEY isn't set")?;
+    let trusted = ditto::signing::TRUSTED.trim();
+    if !trusted.is_empty() && ditto::signing::public_of(&key)? != trusted {
+        anyhow::bail!("This isn't the key that DITTO trusts");
+    }
+    let sum = ditto::disk::hex(&sha2::Sha256::digest(std::fs::read(zip)?));
+    let name = zip
+        .file_name()
+        .context("No file name")?
+        .to_string_lossy()
+        .into_owned();
+    let sig = ditto::signing::sign(&key, update::CURRENT_VERSION, &name, &sum)?;
+    std::fs::write(zip.with_file_name(format!("{name}.sig")), sig)?;
+    Ok(())
+}
+
 fn cli(args: &[String]) -> Result<()> {
     let value = |flag: &str| {
         args.iter()
@@ -66,6 +87,14 @@ fn cli(args: &[String]) -> Result<()> {
             .cloned()
     };
     let path = Catalog::default_path();
+    if args.iter().any(|a| a == "--mcp") {
+        // How Claude's desktop app talks to DITTO.
+        let _ = Catalog::open(&path)?;
+        return ditto::mcp::serve(&path, std::io::stdin().lock(), std::io::stdout().lock());
+    }
+    if let Some(zip) = value("--sign") {
+        return sign(&PathBuf::from(zip));
+    }
     if args.iter().any(|a| a == "--version") {
         println!("ditto {}", update::CURRENT_VERSION);
     } else if args.iter().any(|a| a == "--drives") {

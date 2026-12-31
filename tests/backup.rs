@@ -85,6 +85,8 @@ fn both_copies_match_and_the_original_is_untouched() {
                 .unwrap(),
         );
         assert_eq!(a, b);
+        let list = fs::read_to_string(root.join("_ditto/contents.txt")).unwrap();
+        assert!(list.contains("01_cam_orig/A001/A001C002.mov\t20000001\t1\t"));
         // The checksum list on the drive matches the files.
         let list = fs::read_dir(root.join("_ditto/checksums"))
             .unwrap()

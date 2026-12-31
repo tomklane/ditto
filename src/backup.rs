@@ -862,13 +862,20 @@ pub fn run(b: Backup) -> Result<Report> {
         }
         *b.lanes[ti].note.lock().unwrap() = "Updating the index".into();
         let r = write_records(&mut cat, t, &b.name, &files, &stamp)
-            .and_then(|_| rescan(&mut cat, t.drive, &t.vol));
+            .and_then(|_| rescan(&mut cat, t.drive, &t.vol))
+            .and_then(|_| write_contents(&cat, t));
         if let Err(e) = r {
             report.drives[ti]
                 .problems
                 .push(("The index".into(), format!("{e:#}")));
         }
         *b.lanes[ti].note.lock().unwrap() = "Done".into();
+    }
+    // The originals were read too, so the index can show how many copies each one has.
+    let from: HashSet<i64> = origin.iter().map(|(d, _)| *d).filter(|d| *d != 0).collect();
+    for d in from {
+        cat.apply_read_files(d)?;
+        cat.refresh_folder_hashes(d)?;
     }
     record(&cat, &b, &report)?;
     Ok(report)
@@ -1015,6 +1022,26 @@ fn write_records(
             .join("checksums")
             .join(format!("{stamp}_{safe}.xxh128")),
         list.as_bytes(),
+    )
+}
+
+/// Leaves a plain list of everything on the drive, readable on any computer without DITTO.
+fn write_contents(cat: &Catalog, t: &Target) -> Result<()> {
+    let mut s = String::from("Path\tBytes\tFiles\tModified\tXXH128\r\n");
+    for (e, p) in cat.paths(t.drive)? {
+        if e.kind != scan::DIR {
+            s += &format!(
+                "{p}\t{}\t{}\t{}\t{}\r\n",
+                e.size,
+                e.files,
+                crate::util::date_time(e.mtime),
+                e.hash.map(|h| disk::hex(&h)).unwrap_or_default()
+            );
+        }
+    }
+    disk::write_small(
+        &t.vol.mount.join(OWN_DIR).join("contents.txt"),
+        s.as_bytes(),
     )
 }
 

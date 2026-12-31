@@ -12,7 +12,7 @@ use crate::volumes::Volume;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 /// A check older than this no longer counts.
@@ -57,6 +57,11 @@ pub struct Judge<'a> {
     /// What is being deleted: (drive, path). Copies in there don't count.
     going: Vec<(i64, String)>,
     now: i64,
+    /// Drives that are plugged in and carry the right label. A copy on one of these only counts
+    /// when it's really there.
+    here: HashMap<i64, Volume>,
+    /// The real location of what's being deleted, whatever path it was chosen by.
+    gone: Vec<PathBuf>,
 }
 
 impl<'a> Judge<'a> {
@@ -70,7 +75,57 @@ impl<'a> Judge<'a> {
             drives: cat.drives()?.into_iter().map(|d| (d.id, d)).collect(),
             going: going.into_iter().map(|(d, p)| (d, path_key(&p))).collect(),
             now,
+            here: HashMap::new(),
+            gone: vec![],
         })
+    }
+
+    /// Also looks at the disks themselves, not only at the index: copies on plugged-in drives have
+    /// to be there, and can't be the very files in `items`.
+    pub fn look(mut self, mounted: &[(i64, Volume)], items: &[PathBuf]) -> Judge<'a> {
+        for (id, v) in mounted {
+            let Some(d) = self.drives.get_mut(id) else {
+                continue;
+            };
+            if !d.label_id.is_empty()
+                && crate::disk::read_label(&v.mount).is_some_and(|l| l.id == d.label_id)
+            {
+                // Which physical drive it's on now matters more than where it was last seen.
+                d.disk = v.disk.clone();
+                self.here.insert(*id, v.clone());
+            }
+        }
+        self.gone = items
+            .iter()
+            .filter_map(|i| std::fs::canonicalize(i).ok())
+            .collect();
+        self
+    }
+
+    /// The volume of a drive that's plugged in and carries the right label.
+    pub fn volume(&self, drive: i64) -> Option<&Volume> {
+        self.here.get(&drive)
+    }
+
+    fn missing(&self, path: &str, e: &Entry) -> Option<&'static str> {
+        const GONE: &str = "isn't where it should be. Scan that drive again";
+        let v = self.here.get(&e.drive)?;
+        let files = files_of(&v.mount, path, e.kind, e.seq.as_ref());
+        let mut total = 0;
+        for f in &files {
+            match std::fs::symlink_metadata(f) {
+                Ok(m) if m.is_file() => total += m.len(),
+                _ => return Some(GONE),
+            }
+        }
+        if files.len() as u64 != e.files.max(1) || total != e.size {
+            return Some(GONE);
+        }
+        let real = files.first().and_then(|f| std::fs::canonicalize(f).ok());
+        if real.is_some_and(|r| self.gone.iter().any(|g| r.starts_with(g))) {
+            return Some("is the file you chose");
+        }
+        None
     }
 
     /// The checked copies that will be left, or the reason it's locked.
@@ -106,7 +161,8 @@ impl<'a> Judge<'a> {
                     crate::util::date(e.checked)
                 ))
             } else {
-                None
+                self.missing(&path, &e)
+                    .map(|w| format!("the copy on {} {w}", d.name))
             };
             match bad {
                 Some(b) => {
@@ -414,13 +470,59 @@ fn read_row(r: &rusqlite::Row) -> rusqlite::Result<ReadFile> {
     })
 }
 
+/// Every file of a file or sequence, on disk.
+pub fn files_of(top: &Path, path: &str, kind: u8, seq: Option<&Seq>) -> Vec<PathBuf> {
+    let p = if path.is_empty() {
+        top.to_path_buf()
+    } else {
+        top.join(path)
+    };
+    match (kind, seq) {
+        (SEQUENCE, Some(q)) => {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            (q.first..=q.last)
+                .filter_map(|n| q.frame_name(name, n))
+                .map(|n| p.with_file_name(n))
+                .filter(|p| std::fs::symlink_metadata(p).is_ok())
+                .collect()
+        }
+        _ => vec![p],
+    }
+}
+
+/// The labelled drive something is on, found by looking for the label file above it. Works
+/// whatever path leads there.
+pub fn labelled_above(cat: &Catalog, path: &Path) -> Result<Option<i64>> {
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let drives = cat.drives()?;
+    for p in [real.as_path(), path] {
+        for up in p.ancestors().skip(1) {
+            if let Some(l) = crate::disk::read_label(up) {
+                if let Some(d) = drives.iter().find(|d| d.label_id == l.id) {
+                    return Ok(Some(d.id));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Which indexed drive a path on this computer is on, and its path from the top of that drive.
 pub fn locate(mounted: &[(i64, Volume)], path: &Path) -> Option<(i64, String)> {
+    let real = std::fs::canonicalize(path).ok();
     mounted
         .iter()
         .filter_map(|(id, v)| {
-            let rel = path.strip_prefix(&v.mount).ok()?;
-            Some((v.mount.as_os_str().len(), *id, relative(rel)))
+            let rel = path
+                .strip_prefix(&v.mount)
+                .map(relative)
+                .ok()
+                // The same place by another path, such as a shortcut or other capitals.
+                .or_else(|| {
+                    let m = std::fs::canonicalize(&v.mount).ok()?;
+                    real.as_ref()?.strip_prefix(m).ok().map(relative)
+                })?;
+            Some((v.mount.as_os_str().len(), *id, rel))
         })
         .max_by_key(|(n, ..)| *n)
         .map(|(_, id, rel)| (id, rel))

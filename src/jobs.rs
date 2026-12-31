@@ -1,8 +1,12 @@
 //! Long-running work, off the window's thread.
 
+use crate::backup::{Lane, Report};
 use crate::catalog::{Catalog, Changes, Hash, Todo};
+use crate::delete::{Erased, Verdict};
 use crate::disk::{read_label, Awake, Buf};
 use crate::fingerprint;
+use crate::reorg::Moved;
+use crate::resolve::{Exported, Relinked};
 use crate::scan::{self, join, Progress};
 use crate::util::now;
 use crate::volumes::Volume;
@@ -17,6 +21,42 @@ pub enum Kind {
     Scan,
     Fingerprint,
     Check,
+    Backup,
+    Review,
+    Hold,
+    PutBack,
+    Erase,
+    Reorganize,
+    Undo,
+    ExportResolve,
+    Relink,
+}
+
+impl Kind {
+    /// Changes files on a drive, so only one of these runs at a time.
+    pub fn changes_files(self) -> bool {
+        matches!(
+            self,
+            Kind::Backup | Kind::Hold | Kind::PutBack | Kind::Erase | Kind::Reorganize | Kind::Undo
+        )
+    }
+
+    pub fn doing(self) -> &'static str {
+        match self {
+            Kind::Scan => "Indexing",
+            Kind::Fingerprint => "Fingerprinting",
+            Kind::Check => "Checking",
+            Kind::Backup => "Backing up",
+            Kind::Review => "Looking at",
+            Kind::Hold => "Moving to Ready to delete:",
+            Kind::PutBack => "Putting back",
+            Kind::Erase => "Erasing",
+            Kind::Reorganize => "Reorganizing",
+            Kind::Undo => "Undoing",
+            Kind::ExportResolve => "Exporting",
+            Kind::Relink => "Relinking",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -40,6 +80,14 @@ pub enum Outcome {
         /// The disk has a label, so these copies now count towards a delete.
         counts: bool,
     },
+    BackedUp(Report),
+    Reviewed(Vec<Verdict>),
+    Held(Vec<Verdict>),
+    PutBack(PathBuf),
+    Erased(Erased),
+    Moved(Moved),
+    Exported(Exported),
+    Relinked(Relinked),
     Stopped,
     Failed(String),
 }
@@ -48,7 +96,10 @@ pub struct Job {
     pub kind: Kind,
     pub drive: i64,
     pub drive_name: String,
-    pub mount: PathBuf,
+    /// Drives and folders it's using.
+    pub mounts: Vec<PathBuf>,
+    /// Progress of each drive in a backup.
+    pub lanes: Vec<Arc<Lane>>,
     pub started: Instant,
     pub progress: Arc<Progress>,
     /// Bytes to read, when known.
@@ -64,10 +115,78 @@ impl Job {
     pub fn stopping(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+    /// Bytes done and to do.
+    pub fn bytes(&self) -> (u64, u64) {
+        if self.lanes.is_empty() {
+            return (
+                self.progress.bytes.load(Ordering::Relaxed),
+                self.total.load(Ordering::Relaxed),
+            );
+        }
+        self.lanes.iter().fold((0, 0), |a, l| {
+            (
+                a.0 + l.bytes.load(Ordering::Relaxed),
+                a.1 + l.total.load(Ordering::Relaxed),
+            )
+        })
+    }
 }
 
-/// Starts a job. `wake` is called when it ends.
+/// What a running job gets to work with.
+pub struct Work {
+    pub progress: Arc<Progress>,
+    pub total: Arc<AtomicU64>,
+    pub cancel: Arc<AtomicBool>,
+    pub lanes: Vec<Arc<Lane>>,
+}
+
+/// Starts any job on its own thread. `wake` is called when it ends.
 pub fn start(
+    kind: Kind,
+    name: String,
+    drive: i64,
+    mounts: Vec<PathBuf>,
+    lanes: Vec<Arc<Lane>>,
+    wake: impl Fn() + Send + 'static,
+    work: impl FnOnce(&Work) -> Result<Outcome> + Send + 'static,
+) -> Job {
+    let job = Job {
+        kind,
+        drive,
+        drive_name: name,
+        mounts,
+        lanes: lanes.clone(),
+        started: Instant::now(),
+        progress: Arc::default(),
+        total: Arc::default(),
+        cancel: Arc::default(),
+        outcome: Arc::default(),
+    };
+    let w = Work {
+        progress: job.progress.clone(),
+        total: job.total.clone(),
+        cancel: job.cancel.clone(),
+        lanes,
+    };
+    let o = job.outcome.clone();
+    std::thread::Builder::new()
+        .stack_size(32 << 20)
+        .spawn(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&w)));
+            *o.lock().unwrap() = Some(match r {
+                Ok(Ok(r)) => r,
+                Ok(Err(_)) if w.cancel.load(Ordering::Relaxed) => Outcome::Stopped,
+                Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
+                Err(_) => Outcome::Failed("DITTO ran into a bug and stopped this job".into()),
+            });
+            wake();
+        })
+        .expect("can't start a thread");
+    job
+}
+
+/// Indexes, fingerprints or checks one drive.
+pub fn start_drive(
     kind: Kind,
     catalog: PathBuf,
     drive: i64,
@@ -75,40 +194,20 @@ pub fn start(
     vol: Volume,
     wake: impl Fn() + Send + 'static,
 ) -> Job {
-    let job = Job {
+    let mounts = vec![vol.mount.clone()];
+    start(
         kind,
-        drive,
         drive_name,
-        mount: vol.mount.clone(),
-        started: Instant::now(),
-        progress: Arc::default(),
-        total: Arc::default(),
-        cancel: Arc::default(),
-        outcome: Arc::default(),
-    };
-    let (p, t, c, o) = (
-        job.progress.clone(),
-        job.total.clone(),
-        job.cancel.clone(),
-        job.outcome.clone(),
-    );
-    std::thread::Builder::new()
-        .stack_size(32 << 20)
-        .spawn(move || {
-            let r = match kind {
-                Kind::Scan => run_scan(&catalog, drive, &vol, &p, &c),
-                Kind::Fingerprint => run_fingerprint(&catalog, drive, &vol, &p, &t, &c),
-                Kind::Check => run_check(&catalog, drive, &vol, &p, &t, &c),
-            };
-            *o.lock().unwrap() = Some(match r {
-                Ok(r) => r,
-                Err(_) if c.load(Ordering::Relaxed) => Outcome::Stopped,
-                Err(e) => Outcome::Failed(format!("{e:#}")),
-            });
-            wake();
-        })
-        .expect("can't start a thread");
-    job
+        drive,
+        mounts,
+        vec![],
+        wake,
+        move |w| match kind {
+            Kind::Scan => run_scan(&catalog, drive, &vol, &w.progress, &w.cancel),
+            Kind::Check => run_check(&catalog, drive, &vol, &w.progress, &w.total, &w.cancel),
+            _ => run_fingerprint(&catalog, drive, &vol, &w.progress, &w.total, &w.cancel),
+        },
+    )
 }
 
 pub fn run_scan(

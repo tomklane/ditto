@@ -3,7 +3,7 @@
 use crate::theme::{self, ACCENT, BAD, DIM, GOOD, LINE, PANEL, SELECTED, WARN};
 use anyhow::Result;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use ditto::catalog::{Catalog, Copies, Drive, Duplicate, Entry, Found, Project};
+use ditto::catalog::{Catalog, Copies, Drive, Duplicate, Entry, Found, Project, Role};
 use ditto::jobs::{self, Job, Kind, Outcome};
 use ditto::scan::{join, DIR, FILE, LINK, SEQUENCE};
 use ditto::sheet::{self, ListedDrive};
@@ -21,6 +21,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod work;
+use work::Do;
+
 const ROW: f32 = 26.0;
 const RESULTS: usize = 1000;
 
@@ -30,6 +33,9 @@ enum View {
     Projects,
     Duplicates,
     Search,
+    Backup,
+    Delete,
+    Reorganize,
 }
 
 type SearchHits = (Vec<Found>, Vec<(i64, String, String)>);
@@ -40,6 +46,7 @@ enum Msg {
     Duplicates(Result<Vec<Duplicate>, String>),
     Update(Result<Option<Release>, String>, bool),
     UpdateReady(Result<PathBuf, String>),
+    Reorg(work::Look),
 }
 
 enum Dialog {
@@ -49,7 +56,25 @@ enum Dialog {
         choices: Vec<String>,
         name: String,
         shared_id: bool,
+        /// Write a label on the disk first.
+        label: bool,
+        role: Role,
+        error: String,
     },
+    /// Write a label on a disk.
+    Label {
+        vol: Volume,
+        name: String,
+        /// The label it carries now, if it belongs to another drive.
+        now: String,
+        error: String,
+    },
+    Erase(Vec<String>),
+    Relinked(ditto::resolve::Relinked),
+    /// A new signing key: (private, public).
+    Key(String, String),
+    /// Closing the window would stop something.
+    Quit,
     /// A disk and its clone look the same to the computer, so ask.
     Which {
         vol: Volume,
@@ -61,6 +86,7 @@ enum Dialog {
         name: String,
         location: String,
         notes: String,
+        role: Role,
         error: String,
     },
     Forget(i64, String),
@@ -83,6 +109,8 @@ enum Todo {
     Copy(String),
     Dialog(Dialog),
     Report(i64),
+    Work(Do),
+    Label(Volume, Option<String>),
     ChooseFolder,
     ChooseList,
 }
@@ -123,6 +151,8 @@ pub struct App {
     release: Option<Release>,
     update_note: String,
     updating: Option<(Arc<Mutex<f32>>, Arc<AtomicBool>)>,
+    work: work::State,
+    quitting: bool,
 }
 
 impl App {
@@ -183,6 +213,8 @@ impl App {
             release: None,
             update_note: String::new(),
             updating: None,
+            work: Default::default(),
+            quitting: false,
         };
         app.reload();
         if let Some(d) = app.drives.first().map(|d| d.id) {
@@ -192,6 +224,14 @@ impl App {
         match std::env::var("DITTO_VIEW").as_deref() {
             Ok("projects") => app.show(View::Projects),
             Ok("duplicates") => app.show(View::Duplicates),
+            Ok("backup") => app.show(View::Backup),
+            Ok("delete") => app.show(View::Delete),
+            Ok("settings") => app.dialog = Some(Dialog::Settings),
+            Ok(q) if q.starts_with("reorganize:") => {
+                if let Some(d) = app.drives.first().map(|d| d.id) {
+                    app.do_work(Do::Reorganize(d, q[11..].into()));
+                }
+            }
             Ok(q) if q.starts_with("search:") => {
                 app.query = q[7..].into();
                 app.search();
@@ -236,6 +276,7 @@ impl App {
         self.projects = None;
         self.duplicates = None;
         self.open_group = None;
+        self.reload_work();
         if let Some(d) = self.drive {
             // Entry ids change with every scan, so go back to the top of the drive.
             let keep = self.folder.filter(
@@ -287,6 +328,11 @@ impl App {
 
     fn show(&mut self, v: View) {
         self.view = v;
+        if v == View::Drives && self.drive.is_none() {
+            if let Some(d) = self.drives.first().map(|d| d.id) {
+                self.open(d, None, None);
+            }
+        }
         let need = match v {
             View::Projects => self.projects.is_none(),
             View::Duplicates => self.duplicates.is_none(),
@@ -368,13 +414,19 @@ impl App {
     }
 
     fn busy(&self, mount: &Path) -> bool {
-        self.jobs.iter().any(|j| j.mount == mount)
+        self.jobs
+            .iter()
+            .any(|j| j.mounts.iter().any(|m| m == mount))
     }
 
     fn ask_index(&mut self, vol: Volume) {
         let choices = self.could_be(&vol);
         let shared_id = !choices.is_empty() && !vol.id.starts_with("folder:");
-        let name = if choices.is_empty() {
+        let on_disk = ditto::disk::read_label(&vol.mount).map(|l| l.name);
+        let name = if let (true, Some(l)) = (choices.is_empty(), on_disk) {
+            // Labelled on another computer, or before the index was lost.
+            l
+        } else if choices.is_empty() {
             // A drive from the imported list with the same name is the likely match.
             let key = util::name_key(&vol.label);
             self.drives
@@ -392,11 +444,26 @@ impl App {
         } else {
             choices[0].clone()
         };
+        // Named like a backup, or on the old list: a backup drive. Anything else is probably where
+        // the work is, and mustn't count as a copy.
+        let known = self.drives.iter().find(|d| d.name == name);
+        let role = match known {
+            Some(d) => d.role,
+            None if name.to_lowercase().contains("backup")
+                || util::other_of_pair(&name).is_some() =>
+            {
+                Role::Backup
+            }
+            None => Role::Work,
+        };
         self.dialog = Some(Dialog::Index {
+            role,
             vol,
             choices,
             name,
             shared_id,
+            label: false,
+            error: String::new(),
         });
     }
 
@@ -412,7 +479,7 @@ impl App {
             .map(|d| d.name.clone())
             .unwrap_or_default();
         let ctx = self.ctx.clone();
-        self.jobs.push(jobs::start(
+        self.jobs.push(jobs::start_drive(
             kind,
             self.cat.path().to_owned(),
             drive,
@@ -446,7 +513,20 @@ impl App {
     /// Every drive this disk could be. A clone has the same ID as its original, so a disk that
     /// matches "Backup07 A" might really be "Backup07 B", even if B was never indexed.
     fn could_be(&self, v: &Volume) -> Vec<String> {
-        let mut names: Vec<String> = self.known(v).iter().map(|d| d.name.clone()).collect();
+        let known = self.known(v);
+        let mut names: Vec<String> = known.iter().map(|d| d.name.clone()).collect();
+        if known.iter().any(|d| !d.label_id.is_empty()) {
+            // Its label says which one it is.
+            return names;
+        }
+        if v.label_id.is_empty() && !v.id.is_empty() {
+            // It's the clone of a labelled disk, and has no label of its own yet.
+            for d in &self.drives {
+                if !d.label_id.is_empty() && d.ids.contains(&v.id) {
+                    names.extend(util::other_of_pair(&d.name));
+                }
+            }
+        }
         if !v.id.starts_with("folder:") {
             for other in names.clone().iter().filter_map(|n| util::other_of_pair(n)) {
                 if !names.iter().any(|n| n.eq_ignore_ascii_case(&other)) {
@@ -487,6 +567,10 @@ impl App {
         }
         self.reload();
         for (kind, drive, name, o) in done {
+            if let Some((t, c)) = self.finished(kind, &name, &o) {
+                self.note = Some((t, c, Instant::now()));
+                continue;
+            }
             match o {
                 Outcome::Scanned {
                     files,
@@ -576,8 +660,11 @@ impl App {
                     Kind::Check => {
                         format!("Stopped. The check of {name} carries on from here next time.")
                     }
+                    Kind::Erase => "Stopped. Nothing was erased.".into(),
+                    _ => "Stopped".into(),
                 }),
                 Outcome::Failed(e) => self.fail(format!("{name}: {e}")),
+                _ => {}
             }
         }
     }
@@ -675,6 +762,7 @@ impl App {
                     Err(e) if asked => self.update_note = e,
                     _ => {}
                 },
+                Msg::Reorg(l) => self.looked(l),
                 Msg::UpdateReady(r) => {
                     self.updating = None;
                     match r.and_then(|t| update::relaunch(&t).map_err(|e| e.to_string())) {
@@ -702,6 +790,8 @@ impl App {
                 (View::Drives, "Drives"),
                 (View::Projects, "Projects"),
                 (View::Duplicates, "Duplicates"),
+                (View::Backup, "Back up"),
+                (View::Delete, "Delete"),
             ] {
                 if tab(ui, t, self.view == v).clicked() {
                     self.show(v);
@@ -758,13 +848,8 @@ impl App {
         for j in &self.jobs {
             ui.horizontal(|ui| {
                 let files = j.progress.files.load(Ordering::Relaxed);
-                let bytes = j.progress.bytes.load(Ordering::Relaxed);
-                let total = j.total.load(Ordering::Relaxed);
-                let what = match j.kind {
-                    Kind::Scan => "Indexing",
-                    Kind::Fingerprint => "Fingerprinting",
-                    Kind::Check => "Checking",
-                };
+                let (bytes, total) = j.bytes();
+                let what = j.kind.doing();
                 ui.label(RichText::new(format!("{what} {}", j.drive_name)).family(theme::strong()));
                 if j.kind != Kind::Scan && total > 0 {
                     let f = (bytes as f64 / total as f64).min(1.0) as f32;
@@ -787,11 +872,13 @@ impl App {
                     ui.label(t);
                 } else {
                     ui.spinner();
-                    ui.label(format!(
-                        "{}, {}",
-                        plural(files, "file", "files"),
-                        size(bytes)
-                    ));
+                    if j.kind == Kind::Scan {
+                        ui.label(format!(
+                            "{}, {}",
+                            plural(files, "file", "files"),
+                            size(bytes)
+                        ));
+                    }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if j.stopping() {
@@ -940,12 +1027,46 @@ impl App {
                         name: d.name.clone(),
                         location: d.location.clone(),
                         notes: d.notes.clone(),
+                        role: d.role,
                         error: String::new(),
                     }));
                 }
                 if let Some(v) = &vol {
                     let idle = !self.busy(&v.mount);
-                    if d.is_scanned() && d.hashed < d.size {
+                    let labelled = !d.label_id.is_empty();
+                    if labelled && d.is_scanned() && d.size > 0 {
+                        let half = d.check_from > 0 && self.half_checked(&d);
+                        if ui
+                            .add_enabled(
+                                idle,
+                                egui::Button::new(if half { "Carry on checking" } else { "Check" }),
+                            )
+                            .on_hover_text(format!(
+                                "Reads every file again and compares it with its fingerprint, to \
+                                 find damage. All {} takes a spinning disk roughly {}. You can \
+                                 stop and carry on later.",
+                                size(d.size),
+                                util::duration(d.size as f64 / 150e6)
+                            ))
+                            .clicked()
+                        {
+                            todo.push(Todo::Start(Kind::Check, d.id));
+                        }
+                    }
+                    if !labelled
+                        && d.role == Role::Backup
+                        && !v.disk.is_empty()
+                        && ui
+                            .add_enabled(idle, egui::Button::new("Label this disk…"))
+                            .on_hover_text(
+                                "Writes a small file on the disk that says which one it is. Its \
+                                 copies only count towards a delete once it has one.",
+                            )
+                            .clicked()
+                    {
+                        todo.push(Todo::Label(v.clone(), Some(d.name.clone())));
+                    }
+                    if !labelled && d.is_scanned() && d.hashed < d.size {
                         let left = d.size - d.hashed;
                         if ui
                             .add_enabled(idle, egui::Button::new("Fingerprint"))
@@ -990,7 +1111,19 @@ impl App {
                     parts.push((format!("{} free of {}", size(d.free), size(d.total)), DIM));
                 }
                 parts.push((format!("scanned {}", date_time(d.scanned)), DIM));
+                if d.role != Role::Backup {
+                    parts.push((d.role.label().to_lowercase(), DIM));
+                }
+                if !d.label_id.is_empty() && d.size > 0 {
+                    let f = d.checked as f64 / d.size as f64;
+                    parts.push(if f >= 1.0 {
+                        ("all checked".into(), GOOD)
+                    } else {
+                        (format!("{:.0}% checked", (f * 100.0).min(99.0)), DIM)
+                    });
+                }
                 parts.push(match d.fingerprinted() {
+                    f if !d.label_id.is_empty() && f >= 1.0 => (String::new(), DIM),
                     f if d.size > 0 && f >= 1.0 => ("all fingerprinted".into(), GOOD),
                     f if f > 0.0 => (format!("{:.0}% fingerprinted", (f * 100.0).min(99.0)), DIM),
                     _ => ("not fingerprinted".into(), DIM),
@@ -1008,6 +1141,7 @@ impl App {
             if !d.location.is_empty() {
                 parts.push((format!("kept in: {}", d.location), DIM));
             }
+            parts.retain(|(t, _)| !t.is_empty());
             for (i, (t, c)) in parts.into_iter().enumerate() {
                 if i > 0 {
                     ui.label(RichText::new(",  ").color(DIM));
@@ -1092,6 +1226,15 @@ impl App {
         }
         self.entry_table(ui, &d, todo);
         self.keys(ui, &d, todo);
+    }
+
+    /// A check that was stopped part way.
+    fn half_checked(&self, d: &Drive) -> bool {
+        d.checked > 0
+            && self
+                .cat
+                .checked_since(d.id, d.check_from)
+                .is_ok_and(|(some, all)| some && !all)
     }
 
     fn keys(&mut self, ui: &mut Ui, d: &Drive, todo: &mut Vec<Todo>) {
@@ -1191,6 +1334,7 @@ impl App {
                 row.col(|ui| right(ui, &date(e.mtime), DIM));
                 row.col(|ui| {
                     let (t, c) = match self.copies.get(&e.id) {
+                        Some(0) => ("Not backed up".into(), DIM),
                         Some(1) => ("1 copy".into(), theme::TEXT),
                         Some(n) => (format!("{n} copies"), GOOD),
                         None if e.size == 0 => (String::new(), DIM),
@@ -1269,6 +1413,9 @@ impl App {
                             date_time(e.mtime),
                         );
                         row("Drive", d.name.clone());
+                        if e.checked > 0 {
+                            row("Last checked", date_time(e.checked));
+                        }
                         if let Some(h) = e.hash.filter(|_| e.size > 0) {
                             let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
                             row("Fingerprint", format!("{}…", &hex[..12]));
@@ -1305,6 +1452,22 @@ impl App {
                             Some(v) => v.mount.join(&rel).display().to_string(),
                             None => format!("{}/{rel}", d.name),
                         }));
+                    }
+                    if let Some(v) = vol.filter(|_| e.kind != LINK && e.kind != SEQUENCE) {
+                        if ui
+                            .button("Back up…")
+                            .on_hover_text("Copy this to other backup drives")
+                            .clicked()
+                        {
+                            todo.push(Todo::Work(Do::AddSource(v.mount.join(&rel))));
+                        }
+                        if ui
+                            .button("Delete…")
+                            .on_hover_text("See whether this can safely be deleted")
+                            .clicked()
+                        {
+                            todo.push(Todo::Work(Do::AddItem(v.mount.join(&rel))));
+                        }
                     }
                     if let Some(v) = vol {
                         let t = if cfg!(target_os = "macos") {
@@ -1422,6 +1585,7 @@ impl App {
                     row.col(|ui| {
                         let c = match p.copies {
                             Copies::NotScanned | Copies::NotChecked => DIM,
+                            Copies::Checked(0) => WARN,
                             Copies::Checked(1) => theme::TEXT,
                             Copies::Checked(_) => GOOD,
                         };
@@ -1457,6 +1621,19 @@ impl App {
                                     x.entry.as_ref().map(|e| e.id),
                                     None,
                                 ));
+                            }
+                        }
+                        let first = p
+                            .places
+                            .iter()
+                            .find(|x| x.entry.is_some() && x.role == Role::Backup);
+                        if let Some(x) = first {
+                            if ui
+                                .add(egui::Button::new("Reorganize…").small())
+                                .on_hover_text("Sort this project into the standard folders")
+                                .clicked()
+                            {
+                                todo.push(Todo::Work(Do::Reorganize(x.drive, x.name.clone())));
                             }
                         }
                     });
@@ -1597,6 +1774,14 @@ impl App {
                             ui.add_space(4.0);
                             icon(ui, f.entry.kind, ACCENT);
                             ui.add(egui::Label::new(&f.entry.name).truncate());
+                            if !f.was.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("was {}", f.was)).small().color(DIM),
+                                    )
+                                    .truncate(),
+                                );
+                            }
                         });
                         row.col(|ui| {
                             ui.add_space(4.0);
@@ -1659,6 +1844,9 @@ impl App {
                     choices,
                     name,
                     shared_id,
+                    label,
+                    role,
+                    error,
                 } => {
                     ui.heading("Index this drive");
                     ui.label(
@@ -1687,13 +1875,204 @@ impl App {
                             .margin(egui::Margin::symmetric(9, 6))
                             .desired_width(f32::INFINITY),
                     );
-                    wrap(ui, "DITTO only reads the drive. Nothing on it is changed.", DIM);
+                    if !vol.id.starts_with("folder:") && !vol.system {
+                        ui.horizontal(|ui| {
+                            ui.label("This drive is for");
+                            pick_role(ui, role);
+                        });
+                    }
+                    if *role == Role::Backup && vol.label_id.is_empty() && !vol.disk.is_empty() {
+                        ui.checkbox(label, "Also label this disk").on_hover_text(
+                            "DITTO needs a label on every backup drive before its copies count \
+                             towards a delete. You can do this later.",
+                        );
+                    }
+                    wrap(
+                        ui,
+                        if *label {
+                            "DITTO writes one small file, in a folder called _ditto. Nothing else \
+                             on the drive is changed."
+                        } else {
+                            "DITTO only reads the drive. Nothing on it is changed."
+                        },
+                        DIM,
+                    );
+                    if !error.is_empty() {
+                        wrap(ui, error, BAD);
+                    }
                     ui.horizontal(|ui| {
                         if primary(ui, "Start indexing", !name.trim().is_empty()).clicked() {
-                            self.start_named(Kind::Scan, name, vol.clone());
-                            keep = false;
+                            // Set first, so nothing on a work drive ever counts as a copy.
+                            if let Ok(id) = self.cat.ensure_drive(name) {
+                                let _ = self.cat.set_role(id, *role);
+                            }
+                            let done = if *label && *role == Role::Backup {
+                                self.label_disk(vol, name, false)
+                            } else {
+                                self.start_named(Kind::Scan, name, vol.clone());
+                                Ok(())
+                            };
+                            match done {
+                                Ok(()) => keep = false,
+                                Err(e) => *error = format!("{e:#}"),
+                            }
                         }
                         if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Label {
+                    vol,
+                    name,
+                    now,
+                    error,
+                } => {
+                    ui.heading("Label this disk");
+                    ui.label(
+                        RichText::new(format!(
+                            "{}, {}, {}",
+                            vol.label,
+                            size(vol.total),
+                            vol.mount.display()
+                        ))
+                        .color(DIM),
+                    );
+                    wrap(
+                        ui,
+                        "Use the name written on the disk itself, ending in A or B for a pair. \
+                         DITTO saves it in one small file, in a folder called _ditto. Nothing else \
+                         on the disk is changed.",
+                        theme::TEXT,
+                    );
+                    if !now.is_empty() {
+                        wrap(
+                            ui,
+                            &format!(
+                                "This disk is already labelled {now}. Only change it if this is \
+                                 really another disk, such as a clone. The checks made on {now} \
+                                 are then cleared, and it has to be checked again."
+                            ),
+                            WARN,
+                        );
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .hint_text("Backup19 A")
+                            .margin(egui::Margin::symmetric(9, 6))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !error.is_empty() {
+                        wrap(ui, error, BAD);
+                    }
+                    ui.horizontal(|ui| {
+                        let t = if now.is_empty() {
+                            "Save label"
+                        } else {
+                            "Replace label"
+                        };
+                        if primary(ui, t, !name.trim().is_empty()).clicked() {
+                            match self.label_disk(vol, name, !now.is_empty()) {
+                                Ok(()) => keep = false,
+                                Err(e) => *error = format!("{e:#}"),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Erase(ids) => keep = self.erase_dialog(ui, ids, todo),
+                Dialog::Relinked(r) => {
+                    let bad = r.offline.len() + r.elsewhere.len();
+                    ui.heading(if bad == 0 {
+                        "Every clip is online"
+                    } else {
+                        "Some clips need a look"
+                    });
+                    wrap(
+                        ui,
+                        &format!(
+                            "\"{}\" is open in Resolve now. It's a copy, and your own project \
+                             wasn't changed. {} looked at.",
+                            r.project,
+                            plural(r.clips, "clip", "clips")
+                        ),
+                        theme::TEXT,
+                    );
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for (t, v) in [
+                            ("Offline", &r.offline),
+                            ("Online, but from another folder", &r.elsewhere),
+                        ] {
+                            if !v.is_empty() {
+                                section(ui, t, v.len());
+                                for p in v.iter().take(200) {
+                                    wrap(ui, p, WARN);
+                                }
+                            }
+                        }
+                    });
+                    if ui.button("Close").clicked() {
+                        keep = false;
+                    }
+                }
+                Dialog::Key(private, public) => {
+                    ui.heading("Your signing key");
+                    wrap(
+                        ui,
+                        "Two steps, once. DITTO doesn't keep this key, so do both before you close \
+                         this window.",
+                        theme::TEXT,
+                    );
+                    wrap(
+                        ui,
+                        "1. Copy the private key and paste it into GitHub as a secret called \
+                         DITTO_SIGNING_KEY. Never send it to anyone, and don't paste it in a chat.",
+                        theme::TEXT,
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy the private key").clicked() {
+                            ui.ctx().copy_text(private.clone());
+                        }
+                        if ui.button("Open GitHub's secrets page").clicked() {
+                            let _ = open::that(format!(
+                                "https://github.com/{}/settings/secrets/actions/new",
+                                update::REPO
+                            ));
+                        }
+                    });
+                    wrap(
+                        ui,
+                        "2. Copy the public key and give it to Claude to build into the next \
+                         version. This one is safe to share.",
+                        theme::TEXT,
+                    );
+                    if ui.button("Copy the public key").clicked() {
+                        ui.ctx().copy_text(public.clone());
+                    }
+                    ui.add_space(6.0);
+                    if ui.button("Close").clicked() {
+                        keep = false;
+                    }
+                }
+                Dialog::Quit => {
+                    ui.heading("Something is still running");
+                    wrap(
+                        ui,
+                        "Closing DITTO stops it. Finished files are kept, and nothing half-copied \
+                         is left behind.",
+                        theme::TEXT,
+                    );
+                    ui.horizontal(|ui| {
+                        if primary(ui, "Keep it running", true).clicked() {
+                            keep = false;
+                        }
+                        if ui.button("Stop and close").clicked() {
+                            for j in &self.jobs {
+                                j.stop();
+                            }
+                            self.quitting = true;
                             keep = false;
                         }
                     });
@@ -1721,6 +2100,7 @@ impl App {
                     name,
                     location,
                     notes,
+                    role,
                     error,
                 } => {
                     ui.heading("Edit drive");
@@ -1737,12 +2117,30 @@ impl App {
                                 .desired_width(f32::INFINITY),
                         );
                     }
+                    ui.label(RichText::new("What it's for").color(DIM));
+                    pick_role(ui, role);
+                    ui.label(
+                        RichText::new("Only backup drives count towards 2 copies.")
+                            .small()
+                            .color(DIM),
+                    );
+                    let vol = self.plugged().into_iter().find(|(d, _)| d == id);
+                    if let Some((_, v)) = vol.filter(|(_, v)| !v.disk.is_empty()) {
+                        if ui.button("Label this disk…").clicked() {
+                            todo.push(Todo::Label(v, None));
+                            keep = false;
+                        }
+                    }
                     if !error.is_empty() {
                         wrap(ui, error, BAD);
                     }
                     ui.horizontal(|ui| {
                         if primary(ui, "Save", true).clicked() {
-                            match self.cat.edit_drive(*id, name, location, notes) {
+                            let r = self
+                                .cat
+                                .edit_drive(*id, name, location, notes)
+                                .and_then(|_| self.cat.set_role(*id, *role));
+                            match r {
                                 Ok(()) => {
                                     keep = false;
                                     self.reload();
@@ -1963,6 +2361,48 @@ impl App {
                             keep = false;
                         }
                     });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Claude").family(theme::strong()));
+                    wrap(
+                        ui,
+                        "Lets the Claude desktop app search this index, explain why something is \
+                         locked and suggest lists. It can't copy, move or delete anything.",
+                        DIM,
+                    );
+                    ui.horizontal(|ui| {
+                        if let Some(c) = ditto::mcp::claude_config() {
+                            if ui.button("Add DITTO to Claude").clicked() {
+                                match ditto::mcp::add_to(&c) {
+                                    Ok(()) => self.say(
+                                        "Added. Quit Claude completely and open it again to use it.",
+                                    ),
+                                    Err(e) => self.fail(format!("{e:#}")),
+                                }
+                                keep = false;
+                            }
+                        }
+                        if ui.button("Copy the setup").clicked() {
+                            ui.ctx().copy_text(ditto::mcp::setup_text());
+                            self.say("Copied. Paste it into Claude's configuration file.");
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Signed updates").family(theme::strong()));
+                    if ditto::signing::TRUSTED.trim().is_empty() {
+                        wrap(
+                            ui,
+                            "Updates are checked for damage, but not signed yet. A signing key \
+                             makes DITTO refuse any update you didn't make.",
+                            DIM,
+                        );
+                        if ui.button("Make a signing key…").clicked() {
+                            let (a, b) = ditto::signing::new_pair();
+                            todo.push(Todo::Dialog(Dialog::Key(a, b)));
+                            keep = false;
+                        }
+                    } else {
+                        wrap(ui, "On. DITTO only installs updates signed with your key.", DIM);
+                    }
                     ui.add_space(6.0);
                     if ui.button("Close").clicked() {
                         keep = false;
@@ -2008,6 +2448,21 @@ impl App {
                         changes: self.cat.last_changes(d).unwrap_or_default(),
                         problems: self.cat.problems(d).unwrap_or_default(),
                         not_found: self.cat.listed_not_found(d).unwrap_or_default(),
+                    });
+                }
+                Todo::Work(d) => self.do_work(d),
+                Todo::Label(vol, name) => {
+                    let on = ditto::disk::read_label(&vol.mount);
+                    let guess = name.or_else(|| self.could_be(&vol).into_iter().next());
+                    let now = on.map(|l| l.name).unwrap_or_default();
+                    self.dialog = Some(Dialog::Label {
+                        name: guess
+                            .filter(|_| now.is_empty())
+                            .or_else(|| util::other_of_pair(&now))
+                            .unwrap_or_else(|| vol.label.clone()),
+                        vol,
+                        now,
+                        error: String::new(),
                     });
                 }
                 Todo::ChooseFolder => {
@@ -2095,7 +2550,19 @@ impl eframe::App for App {
                 View::Projects => self.projects_view(ui, &mut todo),
                 View::Duplicates => self.duplicates_view(ui, &mut todo),
                 View::Search => self.search_view(ui, &mut todo),
+                View::Backup => self.backup_view(ui, &mut todo),
+                View::Delete => self.delete_view(ui, &mut todo),
+                View::Reorganize => self.reorg_view(ui, &mut todo),
             });
+        if self.quitting && self.jobs.is_empty() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if !self.jobs.is_empty() && ui.input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.quitting {
+                self.dialog = Some(Dialog::Quit);
+            }
+        }
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx, &mut todo);
         self.act(todo);
@@ -2320,6 +2787,17 @@ fn icon(ui: &mut Ui, kind: u8, c: Color32) {
             p.rect_stroke(b, 1.5, s, StrokeKind::Inside);
         }
     }
+}
+
+fn pick_role(ui: &mut Ui, role: &mut Role) {
+    egui::ComboBox::from_id_salt("role")
+        .width(180.0)
+        .selected_text(role.label())
+        .show_ui(ui, |ui| {
+            for r in Role::ALL {
+                ui.selectable_value(role, r, r.label());
+            }
+        });
 }
 
 fn head(ui: &mut Ui, t: &str, to_right: bool) {

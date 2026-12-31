@@ -227,7 +227,7 @@ fn a_missing_or_shorter_backup_is_noticed() {
     refused(&t, &src, &t.mounted(), "Scan that drive again");
     // After a scan the index knows, too.
     t.scan("Backup19 A");
-    refused(&t, &src, &t.mounted(), "Only 1 checked copy");
+    refused(&t, &src, &t.mounted(), "No checked copy");
 }
 
 #[test]
@@ -402,4 +402,91 @@ fn putting_back_never_replaces_something_new() {
     assert!(delete::put_back(&t.db(), &id, &all).is_err());
     assert_eq!(contents(&src).len(), 1);
     assert_eq!(t.cat().holds().unwrap().len(), 1);
+}
+
+/// A backup reached by another path must never count as its own second copy.
+#[test]
+#[cfg(unix)]
+fn a_backup_chosen_through_a_shortcut_is_still_recognised() {
+    let (t, _) = setup();
+    let alias = t.dir.path().join("shortcut");
+    std::os::unix::fs::symlink(t.drive("Backup19 A"), &alias).unwrap();
+    let item = alias.join(P);
+    let all = t.mounted();
+    let v = review(&t, &[&item], &all);
+    assert!(!v[0].safe(), "{v:#?}");
+    assert!(hold(&t, &[&item], &all).is_err());
+    // Even when DITTO doesn't know that drive is plugged in.
+    let b = only(&t, &["Backup19 B"]);
+    for i in [&item, &t.drive("Backup19 A").join(P)] {
+        let v = review(&t, &[i], &b);
+        assert!(
+            v[0].locked[0].1.contains("one of your backup drives"),
+            "{v:#?}"
+        );
+        assert!(hold(&t, &[i], &b).is_err());
+    }
+    assert!(t
+        .drive("Backup19 A")
+        .join(P)
+        .join("03_audio/mix.wav")
+        .exists());
+}
+
+/// If something slipped past every earlier check, the last one still looks at the disks.
+#[test]
+fn erasing_counts_only_copies_that_are_really_there() {
+    let (t, src) = setup();
+    let all = t.mounted();
+    hold(&t, &[&src], &all).unwrap();
+    // The copy on A disappears without DITTO being told.
+    fs::remove_dir_all(t.drive("Backup19 A").join(P)).unwrap();
+    let e = format!("{:#}", erase(&t, &all).unwrap_err());
+    assert!(e.contains("Only 1 checked copy, on Backup19 B"), "{e}");
+    assert_eq!(t.cat().holds().unwrap().len(), 1);
+}
+
+/// Two labels on one physical drive, noticed because both are plugged in.
+#[test]
+fn two_partitions_seen_together_count_once() {
+    let (t, src) = setup();
+    let mut all = t.mounted();
+    for (_, v) in &mut all {
+        v.disk = "disk:same".into();
+        v.id = String::new();
+    }
+    refused(&t, &src, &all, "same physical disk");
+}
+
+/// Not run by default: `cargo test --release --test delete -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn a_big_project_stays_quick() {
+    let t = T::new();
+    let src = t.drive("work").join(P);
+    for d in 0..100 {
+        fs::create_dir_all(src.join(format!("d{d}"))).unwrap();
+        for n in 0..400u32 {
+            let p = src.join(format!("d{d}/clip_{n}_x.mov"));
+            fs::write(p, format!("{d} {n}").repeat(200)).unwrap();
+        }
+    }
+    t.backup_drive("Backup19 A");
+    t.backup_drive("Backup19 B");
+    let at = std::time::Instant::now();
+    back_up(&t, &src, &["Backup19 A", "Backup19 B"]);
+    eprintln!("backed up in {:?}", at.elapsed());
+    let all = t.mounted();
+    let at = std::time::Instant::now();
+    back_up(&t, &src, &["Backup19 A", "Backup19 B"]);
+    eprintln!("nothing new to copy: {:?}", at.elapsed());
+    let at = std::time::Instant::now();
+    assert!(review(&t, &[&src], &all)[0].safe());
+    eprintln!("reviewed in {:?}", at.elapsed());
+    let at = std::time::Instant::now();
+    hold(&t, &[&src], &all).unwrap();
+    eprintln!("held in {:?}", at.elapsed());
+    let at = std::time::Instant::now();
+    erase(&t, &all).unwrap();
+    eprintln!("erased in {:?}", at.elapsed());
 }

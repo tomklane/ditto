@@ -38,10 +38,20 @@ jobs:
           codesign --force --deep --sign - "$APP"
           "$APP/Contents/MacOS/ditto" --version
           cd dist && /usr/bin/ditto -c -k --keepParent DITTO.app DITTO-Mac.zip
+      - name: Sign
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          DITTO_SIGNING_KEY: ${{ secrets.DITTO_SIGNING_KEY }}
+        run: |
+          if [ -n "$DITTO_SIGNING_KEY" ]; then
+            dist/DITTO.app/Contents/MacOS/ditto --sign dist/DITTO-Mac.zip
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: DITTO-Mac
-          path: dist/DITTO-Mac.zip
+          path: |
+            dist/DITTO-Mac.zip
+            dist/DITTO-Mac.zip.sig
 
   windows:
     runs-on: windows-latest
@@ -56,10 +66,22 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/ditto.exe dist/DITTO.exe
           Compress-Archive -Path dist/DITTO.exe -DestinationPath dist/DITTO-Windows.zip
+      - name: Sign
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          DITTO_SIGNING_KEY: ${{ secrets.DITTO_SIGNING_KEY }}
+        run: |
+          if ($env:DITTO_SIGNING_KEY) {
+            $p = Start-Process dist/DITTO.exe -ArgumentList "--sign","dist/DITTO-Windows.zip" -Wait -PassThru
+            if ($p.ExitCode -ne 0) { exit 1 }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: DITTO-Windows
-          path: dist/DITTO-Windows.zip
+          path: |
+            dist/DITTO-Windows.zip
+            dist/DITTO-Windows.zip.sig
 
   # Tagging a version publishes it. Both systems must pass first, and both downloads appear together,
   # so the in-app updater never sees half a release.
@@ -81,10 +103,19 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Both downloads must be there, and signed once DITTO trusts a key
+        run: |
+          for f in DITTO-Mac.zip DITTO-Windows.zip; do
+            test -s "dist/$f"
+            if [ -s packaging/update-key.txt ] && [ ! -s "dist/$f.sig" ]; then
+              echo "::error::$f isn't signed. Add the DITTO_SIGNING_KEY secret."
+              exit 1
+            fi
+          done
       - uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/DITTO-Mac.zip
-            dist/DITTO-Windows.zip
+            dist/*.zip
+            dist/*.sig
           body_path: docs/releases/${{ github.ref_name }}.md
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: false

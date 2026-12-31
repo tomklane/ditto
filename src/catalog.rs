@@ -785,6 +785,20 @@ impl Catalog {
         Ok(())
     }
 
+    /// (some files, every file) read in full since `from`.
+    pub fn checked_since(&self, drive: i64, from: i64) -> Result<(bool, bool)> {
+        let any = |cond: &str| -> Result<bool> {
+            Ok(self.db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE drive=?1 AND kind IN (1,2) AND checked{cond}?2)"
+                ),
+                params![drive, from],
+                |r| r.get(0),
+            )?)
+        };
+        Ok((any(">=")?, !any("<")?))
+    }
+
     pub fn set_check_from(&self, drive: i64, from: i64) -> Result<()> {
         self.db.execute(
             "UPDATE drives SET check_from=?2 WHERE id=?1",

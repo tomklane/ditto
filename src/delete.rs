@@ -10,7 +10,7 @@
 use crate::catalog::{same_time, Catalog, Hash};
 use crate::disk::{self, Awake, Buf, HOLD_DIR, OWN_DIR};
 use crate::fingerprint::{self, Frames};
-use crate::safety::{self, path_key, within, Copy, Judge, ReadFile};
+use crate::safety::{self, path_key, within, Judge, ReadFile};
 use crate::scan::{self, join, Node, Progress, Seq, FILE, LINK, SEQUENCE};
 use crate::util::{now, plural, size};
 use crate::volumes::Volume;
@@ -300,49 +300,6 @@ fn inside(item: &Path, path: &str) -> PathBuf {
     }
 }
 
-/// Every file of a part, on disk.
-fn files_of(top: &Path, path: &str, kind: u8, seq: Option<&Seq>) -> Vec<PathBuf> {
-    let p = inside(top, path);
-    match (kind, seq) {
-        (SEQUENCE, Some(q)) => {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            (q.first..=q.last)
-                .filter_map(|n| q.frame_name(name, n))
-                .map(|n| p.with_file_name(n))
-                .filter(|p| fs::symlink_metadata(p).is_ok())
-                .collect()
-        }
-        _ => vec![p],
-    }
-}
-
-/// Is this copy on its drive right now, with the right size?
-fn is_there(c: &Copy, v: &Volume) -> bool {
-    let files = files_of(&v.mount, &c.path, c.entry.kind, c.entry.seq.as_ref());
-    let mut total = 0;
-    for f in &files {
-        match fs::symlink_metadata(f) {
-            Ok(m) if m.is_file() => total += m.len(),
-            _ => return false,
-        }
-    }
-    files.len() as u64 == c.entry.files.max(1) && total == c.entry.size
-}
-
-/// Drives that are plugged in and carry the right label.
-fn trusted<'a>(judge: &Judge, mounted: &'a [(i64, Volume)]) -> HashMap<i64, &'a Volume> {
-    mounted
-        .iter()
-        .filter(|(d, v)| {
-            judge.drive(*d).is_some_and(|x| {
-                !x.label_id.is_empty()
-                    && disk::read_label(&v.mount).is_some_and(|l| l.id == x.label_id)
-            })
-        })
-        .map(|(d, v)| (*d, v))
-        .collect()
-}
-
 // ----- step 0: is it safe? --------------------------------------------------------------------
 
 /// Looks at every chosen file and folder. Files DITTO hasn't read before are read now.
@@ -362,11 +319,20 @@ pub fn review(
     let all = items.clone();
     items.retain(|i| !all.iter().any(|o| o != i && i.starts_with(o)));
 
-    let places: Vec<(i64, String)> = items
-        .iter()
-        .map(|i| safety::locate(mounted, i).unwrap_or_else(|| (0, i.display().to_string())))
-        .collect();
-    let going: Vec<(i64, String)> = places.iter().filter(|(d, _)| *d != 0).cloned().collect();
+    let mut places: Vec<(i64, String)> = Vec::new();
+    for i in &items {
+        places.push(
+            match (safety::locate(mounted, i), safety::labelled_above(&cat, i)?) {
+                // The label file has the last word on which drive this is.
+                (Some((d, rel)), Some(l)) if d == l => (d, rel),
+                (Some(p), None) => p,
+                (None, None) => (0, i.display().to_string()),
+                // On a labelled drive, but not where DITTO knows that drive to be plugged in.
+                (_, Some(_)) => (-1, i.display().to_string()),
+            },
+        );
+    }
+    let going: Vec<(i64, String)> = places.iter().filter(|(d, _)| *d > 0).cloned().collect();
     let mut buf = Buf::new(4 << 20);
     let mut out = Vec::new();
     for (item, (drive, rel)) in items.iter().zip(&places) {
@@ -378,6 +344,17 @@ pub fn review(
             rel: rel.clone(),
             ..Default::default()
         };
+        if *drive == -1 {
+            v.drive = 0;
+            v.locked.push((
+                String::new(),
+                "This is on one of your backup drives, reached by an unusual path. Choose it on \
+                 the drive itself"
+                    .into(),
+            ));
+            out.push(v);
+            continue;
+        }
         if let Some(why) = protected(item, rel, *drive, catalog, mounted) {
             v.locked.push((String::new(), why));
             out.push(v);
@@ -448,28 +425,23 @@ pub fn review(
             };
             nodes.push((n, p, h));
         }
-        let judge = Judge::new(&cat, going.clone())?;
-        let here = trusted(&judge, mounted);
+        let judge = Judge::new(&cat, going.clone())?.look(mounted, &items);
         let mut kept: HashSet<String> = HashSet::new();
         for (n, p, h) in nodes {
             match judge.copies(n.kind, n.size, &h)? {
                 Err(why) => v.locked.push((p, why)),
                 Ok(copies) => {
-                    let seen = copies
-                        .iter()
-                        .any(|c| here.get(&c.drive).is_some_and(|v| is_there(c, v)));
-                    if !seen {
+                    // What's on a plugged-in drive was just seen to be there.
+                    if !copies.iter().any(|c| judge.volume(c.drive).is_some()) {
                         let mut names: Vec<_> =
                             copies.iter().map(|c| c.drive_name.clone()).collect();
                         names.dedup();
-                        let any_here = copies.iter().any(|c| here.contains_key(&c.drive));
                         v.locked.push((
                             p,
-                            if any_here {
-                                format!("Its copy isn't where it should be on {}. Scan that drive again", names.join(" or "))
-                            } else {
-                                format!("Plug in {} so DITTO can confirm the copy", names.join(" or "))
-                            },
+                            format!(
+                                "Plug in {} so DITTO can confirm the copy",
+                                names.join(" or ")
+                            ),
                         ));
                         continue;
                     }
@@ -797,8 +769,8 @@ pub fn erase(
     let mut confirmed: HashSet<(String, u64)> = HashSet::new();
     let mut checks: Vec<(i64, Hash)> = Vec::new();
     {
-        let judge = Judge::new(&cat, vec![])?;
-        let here = trusted(&judge, mounted);
+        let waiting: Vec<PathBuf> = jobs.iter().map(|j| j.dir.clone()).collect();
+        let judge = Judge::new(&cat, vec![])?.look(mounted, &waiting);
         let mut on = |b: u64| {
             progress.bytes.fetch_add(b, Ordering::Relaxed);
         };
@@ -836,8 +808,7 @@ pub fn erase(
                 }
                 let Some((c, v)) = copies
                     .iter()
-                    .filter_map(|c| Some((c, *here.get(&c.drive)?)))
-                    .find(|(c, v)| is_there(c, v))
+                    .find_map(|c| Some((c, judge.volume(c.drive)?)))
                 else {
                     let mut names: Vec<_> = copies.iter().map(|c| c.drive_name.clone()).collect();
                     names.dedup();
@@ -890,7 +861,7 @@ pub fn erase(
         let before = out.problems.len();
         for p in &j.manifest.parts {
             let seq = p.seq.as_deref().and_then(Seq::decode);
-            let files = files_of(&item, &p.path, p.kind, seq.as_ref());
+            let files = safety::files_of(&item, &p.path, p.kind, seq.as_ref());
             let sum: u64 = files
                 .iter()
                 .filter_map(|f| fs::symlink_metadata(f).ok())

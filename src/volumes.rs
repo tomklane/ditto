@@ -76,6 +76,24 @@ impl Finder {
                 id,
             });
         }
+        // For looking at the window during development: folders that stand in for disks. Left out of
+        // released versions, where a folder must never pass for a disk.
+        #[cfg(debug_assertions)]
+        if let Some(d) = std::env::var_os("DITTO_TEST_DRIVES") {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let (mount, label) = (e.path(), e.file_name().to_string_lossy().into_owned());
+                out.push(Volume {
+                    label_id: disk::read_label(&mount).map(|l| l.id).unwrap_or_default(),
+                    id: format!("test:{label}"),
+                    disk: format!("test:{label}"),
+                    fs: "exfat".into(),
+                    total: 3_000_592_982_016,
+                    free: 1_200_000_000_000,
+                    label,
+                    ..folder(&mount)
+                });
+            }
+        }
         // Forget drives that were unplugged, so a different disk at the same path is looked up.
         self.ids = keep;
         out.sort_by(|a, b| (a.system, &a.mount).cmp(&(b.system, &b.mount)));
