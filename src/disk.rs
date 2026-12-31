@@ -213,7 +213,11 @@ fn move_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
         } else {
             r"\\?\"
         };
-        let s = if pre.ends_with("UNC") { &s[1..] } else { &s[..] };
+        let s = if pre.ends_with("UNC") {
+            &s[1..]
+        } else {
+            &s[..]
+        };
         Ok(pre
             .encode_utf16()
             .chain(s.iter().copied())
@@ -263,6 +267,8 @@ pub fn physical(mount: &Path) -> String {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Ioctl::*;
     use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
 
     fn open(name: &str) -> Option<File> {
         use std::os::windows::fs::OpenOptionsExt;
@@ -330,7 +336,9 @@ pub fn physical(mount: &Path) -> String {
                     g.data3,
                     hex(&g.data4)
                 )
-            } else if l.PartitionStyle == PARTITION_STYLE_MBR as u32 && l.Anonymous.Mbr.Signature != 0 {
+            } else if l.PartitionStyle == PARTITION_STYLE_MBR as u32
+                && l.Anonymous.Mbr.Signature != 0
+            {
                 format!("{:08x}", l.Anonymous.Mbr.Signature)
             } else {
                 return String::new();

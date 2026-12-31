@@ -3,10 +3,12 @@
 //! Indexing and searching only ever read. Copying, deleting and reorganizing live in their own
 //! modules, and each one refuses to run unless its safety rules hold.
 
+pub mod backup;
 pub mod catalog;
 pub mod disk;
 pub mod fingerprint;
 pub mod jobs;
+pub mod safety;
 pub mod scan;
 pub mod sheet;
 pub mod update;

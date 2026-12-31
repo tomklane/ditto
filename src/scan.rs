@@ -1,5 +1,6 @@
 //! Reads a drive's folders into memory. Never writes to the drive.
 
+use crate::disk::{HOLD_DIR, OWN_DIR};
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -112,11 +113,16 @@ pub struct Progress {
     pub now: Mutex<String>,
 }
 
+/// Files the operating system makes by itself. They aren't copied.
+pub fn is_junk(name: &str) -> bool {
+    SYSTEM_FILES.contains(&name.to_lowercase().as_str())
+}
+
 pub fn is_system_file(name: &str) -> bool {
     name.starts_with("._") || SYSTEM_FILES.contains(&name.to_lowercase().as_str())
 }
 
-fn is_system_dir(name: &str) -> bool {
+pub fn is_system_dir(name: &str) -> bool {
     SYSTEM_DIRS.contains(&name.to_lowercase().as_str())
 }
 
@@ -265,7 +271,10 @@ impl Walker<'_> {
                     sig: None,
                 });
             } else if meta.is_dir() {
-                if parent.is_none() && is_system_dir(&name) {
+                // Files waiting to be erased must never look like a backup.
+                if name == HOLD_DIR
+                    || (parent.is_none() && (is_system_dir(&name) || name == OWN_DIR))
+                {
                     continue;
                 }
                 dirs.push((name, mtime));

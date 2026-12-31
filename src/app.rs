@@ -359,33 +359,12 @@ impl App {
         v
     }
 
-    fn is_match(d: &Drive, v: &Volume) -> bool {
-        if !v.id.is_empty() && d.ids.contains(&v.id) {
-            return true;
-        }
-        // The same disk has a different ID on Mac and Windows; fall back to its name and size.
-        let other_system = !d.ids.is_empty()
-            && !v.id.is_empty()
-            && !d
-                .ids
-                .iter()
-                .any(|i| i[..4.min(i.len())] == v.id[..4.min(v.id.len())]);
-        d.is_scanned()
-            && other_system
-            && v.total > 0
-            && d.label.eq_ignore_ascii_case(&v.label)
-            && d.total.abs_diff(v.total) < v.total / 500
-    }
-
     fn known(&self, v: &Volume) -> Vec<&Drive> {
-        self.drives
-            .iter()
-            .filter(|d| Self::is_match(d, v))
-            .collect()
+        self.drives.iter().filter(|d| d.matches(v)).collect()
     }
 
     fn volume_of<'a>(&self, d: &Drive, mounted: &'a [Volume]) -> Option<&'a Volume> {
-        mounted.iter().find(|v| Self::is_match(d, v))
+        mounted.iter().find(|v| d.matches(v))
     }
 
     fn busy(&self, mount: &Path) -> bool {
@@ -554,10 +533,48 @@ impl App {
                     );
                     self.note = Some((t, if problems > 0 { WARN } else { GOOD }, Instant::now()));
                 }
+                Outcome::Checked {
+                    files,
+                    damaged,
+                    problems,
+                    counts,
+                } => {
+                    let (t, c) = if damaged > 0 {
+                        (
+                            format!(
+                                "{name}: {} may be damaged. Open Report to see which",
+                                plural(damaged, "file", "files")
+                            ),
+                            BAD,
+                        )
+                    } else if problems > 0 {
+                        (
+                            format!("{name}: {} couldn't be read", count(problems as u64)),
+                            WARN,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "{name}: all {} checked{}",
+                                plural(files, "file", "files"),
+                                if counts {
+                                    ""
+                                } else {
+                                    ". Label this disk so its copies count"
+                                }
+                            ),
+                            GOOD,
+                        )
+                    };
+                    self.note = Some((t, c, Instant::now()));
+                }
                 Outcome::Stopped => self.say(match kind {
                     Kind::Scan => format!("Stopped. The last index of {name} was kept."),
                     Kind::Fingerprint => {
                         format!("Stopped. Finished files on {name} keep their fingerprints.")
+                    }
+                    Kind::Check => {
+                        format!("Stopped. The check of {name} carries on from here next time.")
                     }
                 }),
                 Outcome::Failed(e) => self.fail(format!("{name}: {e}")),
@@ -746,9 +763,10 @@ impl App {
                 let what = match j.kind {
                     Kind::Scan => "Indexing",
                     Kind::Fingerprint => "Fingerprinting",
+                    Kind::Check => "Checking",
                 };
                 ui.label(RichText::new(format!("{what} {}", j.drive_name)).family(theme::strong()));
-                if j.kind == Kind::Fingerprint && total > 0 {
+                if j.kind != Kind::Scan && total > 0 {
                     let f = (bytes as f64 / total as f64).min(1.0) as f32;
                     ui.add(
                         egui::ProgressBar::new(f)

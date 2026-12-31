@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::Xxh3;
 
 pub type Hash = [u8; 16];
-const SCHEMA: i32 = 1;
+const SCHEMA: i32 = 2;
 /// Files smaller than this aren't listed as duplicates.
 pub const MIN_DUPLICATE: u64 = 1_000_000;
 
@@ -35,9 +35,81 @@ pub struct Drive {
     pub hashed: u64,
     pub problems: u64,
     pub listed: u64,
+    /// The ID in the label file DITTO wrote on the disk. Empty until it's labelled.
+    pub label_id: String,
+    /// The physical drive it was last seen on.
+    pub disk: String,
+    pub role: Role,
+    /// Bytes read in full and checked, on a labelled disk.
+    pub checked: u64,
+    /// The check now under way covers everything not checked since this moment.
+    pub check_from: i64,
+}
+
+/// What a drive is for. Only backup drives count towards "2 copies".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    #[default]
+    Backup,
+    Work,
+    Finals,
+}
+
+impl Role {
+    pub const ALL: [Role; 3] = [Role::Backup, Role::Work, Role::Finals];
+    pub fn key(self) -> &'static str {
+        match self {
+            Role::Backup => "backup",
+            Role::Work => "work",
+            Role::Finals => "finals",
+        }
+    }
+    pub fn from_key(s: &str) -> Role {
+        Role::ALL
+            .into_iter()
+            .find(|r| r.key() == s)
+            .unwrap_or_default()
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Role::Backup => "Backups",
+            Role::Work => "Work in progress",
+            Role::Finals => "Finals",
+        }
+    }
 }
 
 impl Drive {
+    /// Is this the disk that's plugged in? A label settles it; without one, a clone and its
+    /// original can't be told apart.
+    pub fn matches(&self, v: &Volume) -> bool {
+        if !self.label_id.is_empty() || !v.label_id.is_empty() {
+            return self.label_id == v.label_id;
+        }
+        if !v.id.is_empty() && self.ids.contains(&v.id) {
+            return true;
+        }
+        // The same disk has a different ID on Mac and Windows; fall back to its name and size.
+        let other_system = !self.ids.is_empty()
+            && !v.id.is_empty()
+            && !self
+                .ids
+                .iter()
+                .any(|i| i[..4.min(i.len())] == v.id[..4.min(v.id.len())]);
+        self.is_scanned()
+            && other_system
+            && v.total > 0
+            && self.label.eq_ignore_ascii_case(&v.label)
+            && self.total.abs_diff(v.total) < v.total / 500
+    }
+
+    /// Two volumes on one physical drive. A cloned pair has the same volume ID on both disks, so
+    /// that isn't mistaken for two partitions.
+    pub fn same_disk(&self, other: &Drive) -> bool {
+        self.id == other.id
+            || (self.disk == other.disk && !self.ids.iter().any(|i| other.ids.contains(i)))
+    }
+
     pub fn is_scanned(&self) -> bool {
         self.scanned > 0
     }
@@ -64,6 +136,8 @@ pub struct Entry {
     pub incomplete: bool,
     pub sig: Option<Hash>,
     pub hash: Option<Hash>,
+    /// When it was last read in full on a labelled disk. 0 = never.
+    pub checked: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +167,7 @@ impl Copies {
         match self {
             Copies::NotScanned => "Not scanned".into(),
             Copies::NotChecked => "Not checked".into(),
+            Copies::Checked(0) => "Not backed up".into(),
             Copies::Checked(1) => "1 copy".into(),
             Copies::Checked(n) => format!("{n} copies"),
         }
@@ -106,6 +181,7 @@ pub struct Place {
     /// None when it's only on the imported list.
     pub entry: Option<Entry>,
     pub name: String,
+    pub role: Role,
 }
 
 #[derive(Clone, Debug)]
@@ -139,10 +215,38 @@ pub struct Todo {
     pub size: u64,
     pub files: u64,
     pub seq: Option<Seq>,
+    pub hash: Option<Hash>,
 }
 
+const UPGRADE_2: &str = "
+    ALTER TABLE drives ADD COLUMN label_id TEXT NOT NULL DEFAULT '';
+    ALTER TABLE drives ADD COLUMN disk TEXT NOT NULL DEFAULT '';
+    ALTER TABLE drives ADD COLUMN role TEXT NOT NULL DEFAULT 'backup';
+    ALTER TABLE drives ADD COLUMN check_from INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE entries ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE read_files(
+        drive INTEGER NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL,
+        mtime INTEGER NOT NULL, hash BLOB NOT NULL, checked INTEGER NOT NULL,
+        PRIMARY KEY(drive, path)) WITHOUT ROWID;
+    CREATE TABLE runs(
+        id INTEGER PRIMARY KEY, at INTEGER NOT NULL, name TEXT NOT NULL, source TEXT NOT NULL,
+        drives TEXT NOT NULL, files INTEGER NOT NULL, size INTEGER NOT NULL,
+        problems INTEGER NOT NULL);
+    CREATE TABLE holds(
+        id TEXT PRIMARY KEY, at INTEGER NOT NULL, root TEXT NOT NULL, original TEXT NOT NULL,
+        held TEXT NOT NULL, size INTEGER NOT NULL, files INTEGER NOT NULL);
+    CREATE TABLE moves(
+        id INTEGER PRIMARY KEY, reorg TEXT NOT NULL, drive INTEGER NOT NULL, at INTEGER NOT NULL,
+        old TEXT NOT NULL, new TEXT NOT NULL, undone INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE reorgs(
+        id TEXT PRIMARY KEY, at INTEGER NOT NULL, project TEXT NOT NULL, plan TEXT NOT NULL,
+        undone INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE log(at INTEGER NOT NULL, what TEXT NOT NULL, detail TEXT NOT NULL);
+    UPDATE drives SET role='work' WHERE ids LIKE 'folder:%';
+    PRAGMA user_version = 2;";
+
 pub struct Catalog {
-    db: Connection,
+    pub(crate) db: Connection,
     path: PathBuf,
 }
 
@@ -151,7 +255,7 @@ fn blob16(v: Option<Vec<u8>>) -> Option<Hash> {
 }
 
 const ENTRY: &str =
-    "e.id,e.drive,e.parent,e.name,e.kind,e.size,e.mtime,e.files,e.seq,e.incomplete,e.sig,e.hash";
+    "e.id,e.drive,e.parent,e.name,e.kind,e.size,e.mtime,e.files,e.seq,e.incomplete,e.sig,e.hash,e.checked";
 
 fn entry(r: &Row) -> rusqlite::Result<Entry> {
     Ok(Entry {
@@ -167,11 +271,12 @@ fn entry(r: &Row) -> rusqlite::Result<Entry> {
         incomplete: r.get(9)?,
         sig: blob16(r.get(10)?),
         hash: blob16(r.get(11)?),
+        checked: r.get(12)?,
     })
 }
 
 /// Same moment, allowing for exFAT drives that shift by whole hours between Mac and Windows.
-fn same_time(a: i64, b: i64) -> bool {
+pub fn same_time(a: i64, b: i64) -> bool {
     let d = (a - b).abs();
     d <= 2 || (d <= 14 * 3600 && (d % 1800 <= 2 || d % 1800 >= 1798))
 }
@@ -223,6 +328,38 @@ impl Catalog {
                 COMMIT;",
             )?;
         }
+        let cat = Catalog {
+            db,
+            path: path.to_path_buf(),
+        };
+        if v < 2 {
+            if v == 1 {
+                cat.backup()?;
+            }
+            // Another window may be doing the same upgrade; the lock makes one of them wait.
+            cat.db.execute_batch("BEGIN IMMEDIATE")?;
+            let v: i32 = cat.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            let r = if v < 2 {
+                cat.db.execute_batch(UPGRADE_2)
+            } else {
+                Ok(())
+            };
+            cat.db
+                .execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+            r?;
+        }
+        Ok(cat)
+    }
+
+    /// Opens the catalog so that nothing in it can be changed.
+    pub fn open_read_only(path: &Path) -> Result<Catalog> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .context("Open DITTO once first, so there's an index to read")?;
+        db.busy_timeout(std::time::Duration::from_secs(10))?;
+        let v: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v != SCHEMA {
+            bail!("Open the DITTO app once, then try again");
+        }
         Ok(Catalog {
             db,
             path: path.to_path_buf(),
@@ -271,7 +408,9 @@ impl Catalog {
             "SELECT d.id,d.name,d.label,d.ids,d.fs,d.total,d.free,d.location,d.notes,d.scanned,d.files,d.size,
                 (SELECT COALESCE(SUM(size),0) FROM entries WHERE drive=d.id AND hash IS NOT NULL AND kind IN (1,2)),
                 (SELECT COUNT(*) FROM problems WHERE drive=d.id),
-                (SELECT COUNT(*) FROM listed WHERE drive=d.id)
+                (SELECT COUNT(*) FROM listed WHERE drive=d.id),
+                d.label_id,d.disk,d.role,d.check_from,
+                (SELECT COALESCE(SUM(size),0) FROM entries WHERE drive=d.id AND checked>0 AND kind IN (1,2))
              FROM drives d",
         )?;
         let mut v: Vec<Drive> = st
@@ -297,6 +436,11 @@ impl Catalog {
                     hashed: r.get::<_, i64>(12)? as u64,
                     problems: r.get::<_, i64>(13)? as u64,
                     listed: r.get::<_, i64>(14)? as u64,
+                    label_id: r.get(15)?,
+                    disk: r.get(16)?,
+                    role: Role::from_key(&r.get::<_, String>(17)?),
+                    check_from: r.get(18)?,
+                    checked: r.get::<_, i64>(19)? as u64,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -346,7 +490,14 @@ impl Catalog {
     /// Removes a drive from the index. The disk itself isn't touched.
     pub fn forget_drive(&mut self, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
-        for t in ["entries", "listed", "problems", "scans", "changes"] {
+        for t in [
+            "entries",
+            "listed",
+            "problems",
+            "scans",
+            "changes",
+            "read_files",
+        ] {
             tx.execute(&format!("DELETE FROM {t} WHERE drive=?1"), [id])?;
         }
         tx.execute("DELETE FROM drives WHERE id=?1", [id])?;
@@ -357,7 +508,7 @@ impl Catalog {
     // ----- scans ----------------------------------------------------------------------------
 
     /// Paths of everything on a drive: id → path.
-    fn paths(&self, drive: i64) -> Result<Vec<(Entry, String)>> {
+    pub fn paths(&self, drive: i64) -> Result<Vec<(Entry, String)>> {
         let mut st = self.db.prepare(&format!(
             "SELECT {ENTRY} FROM entries e WHERE e.drive=?1 ORDER BY e.id"
         ))?;
@@ -386,6 +537,7 @@ impl Catalog {
             files: u64,
             kind: u8,
             hash: Option<Hash>,
+            checked: i64,
             seen: bool,
         }
         let first = self
@@ -405,6 +557,7 @@ impl Catalog {
                         files: e.files,
                         kind: e.kind,
                         hash: e.hash,
+                        checked: e.checked,
                         seen: false,
                     },
                 );
@@ -413,14 +566,21 @@ impl Catalog {
         let mut ch = Changes::default();
         let mut log: Vec<(&str, String, u64)> = Vec::new();
         let tx = self.db.transaction()?;
+        if vol.id.starts_with("folder:") || vol.system {
+            // Not a disk that can hold a backup.
+            tx.execute(
+                "UPDATE drives SET role='work' WHERE id=?1 AND scanned=0",
+                [drive],
+            )?;
+        }
         tx.execute("DELETE FROM entries WHERE drive=?1", [drive])?;
         let base: i64 = tx.query_row("SELECT COALESCE(MAX(id),0)+1 FROM entries", [], |r| {
             r.get(0)
         })?;
         {
             let mut ins = tx.prepare(
-                "INSERT INTO entries(id,drive,parent,name,kind,size,mtime,files,seq,incomplete,sig,hash)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                "INSERT INTO entries(id,drive,parent,name,kind,size,mtime,files,seq,incomplete,sig,hash,checked)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             )?;
             let mut paths: Vec<Option<String>> = vec![None; scan.nodes.len()];
             for (i, n) in scan.nodes.iter().enumerate() {
@@ -429,6 +589,7 @@ impl Catalog {
                     None => n.name.clone(),
                 };
                 let mut hash = None;
+                let mut checked = 0;
                 if n.kind == FILE || n.kind == SEQUENCE {
                     match old.get_mut(&path) {
                         Some(o) => {
@@ -439,6 +600,7 @@ impl Catalog {
                                 && same_time(o.mtime, n.mtime)
                             {
                                 hash = o.hash;
+                                checked = o.checked;
                             } else {
                                 ch.changed += 1;
                                 log.push(("changed", path.clone(), n.size));
@@ -452,7 +614,7 @@ impl Catalog {
                         }
                     }
                 }
-                insert(&mut ins, base, drive, i, n, hash)?;
+                insert(&mut ins, base, drive, i, n, hash, checked)?;
                 if n.kind == DIR {
                     paths[i] = Some(path);
                 }
@@ -484,7 +646,24 @@ impl Catalog {
                 scan.total_size as i64
             ],
         )?;
-        tx.execute("DELETE FROM problems WHERE drive=?1", [drive])?;
+        if !vol.label_id.is_empty() {
+            // A disk labelled on another computer keeps that label here.
+            tx.execute(
+                "UPDATE drives SET label_id=?2 WHERE id=?1 AND label_id=''",
+                params![drive, vol.label_id],
+            )?;
+        }
+        if !vol.disk.is_empty() {
+            tx.execute(
+                "UPDATE drives SET disk=?2 WHERE id=?1",
+                params![drive, vol.disk],
+            )?;
+        }
+        // What a check found stays on the report until the next check.
+        tx.execute(
+            "DELETE FROM problems WHERE drive=?1 AND kind<>'check'",
+            [drive],
+        )?;
         {
             let mut p = tx.prepare("INSERT INTO problems VALUES(?1,'scan',?2,?3)")?;
             for (path, msg) in &scan.problems {
@@ -511,6 +690,7 @@ impl Catalog {
             }
         }
         tx.commit()?;
+        self.apply_read_files(drive)?;
         self.refresh_folder_hashes(drive)?;
         Ok(ch)
     }
@@ -538,14 +718,42 @@ impl Catalog {
         Ok(v)
     }
 
+    pub fn problems_of(&self, drive: i64, kind: &str) -> Result<Vec<(String, String)>> {
+        let mut st = self.db.prepare(
+            "SELECT path,message FROM problems WHERE drive=?1 AND kind=?2 ORDER BY path",
+        )?;
+        let v = st
+            .query_map(params![drive, kind], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// The file couldn't be read, so an earlier check no longer stands.
+    pub fn clear_check(&self, entry: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE entries SET checked=0, hash=NULL WHERE id=?1",
+            [entry],
+        )?;
+        Ok(())
+    }
+
     // ----- fingerprints ---------------------------------------------------------------------
 
     /// Files on a drive that don't have a fingerprint yet.
     pub fn without_fingerprint(&self, drive: i64) -> Result<Vec<Todo>> {
+        self.todo(drive, |e| e.hash.is_none())
+    }
+
+    /// Files that haven't been read in full since `from`.
+    pub fn not_checked_since(&self, drive: i64, from: i64) -> Result<Vec<Todo>> {
+        self.todo(drive, |e| e.checked < from.max(1))
+    }
+
+    fn todo(&self, drive: i64, want: impl Fn(&Entry) -> bool) -> Result<Vec<Todo>> {
         Ok(self
             .paths(drive)?
             .into_iter()
-            .filter(|(e, _)| (e.kind == FILE || e.kind == SEQUENCE) && e.hash.is_none())
+            .filter(|(e, _)| (e.kind == FILE || e.kind == SEQUENCE) && want(e))
             .map(|(e, path)| Todo {
                 id: e.id,
                 folder: path[..path.len() - e.name.len()]
@@ -556,32 +764,43 @@ impl Catalog {
                 size: e.size,
                 files: e.files,
                 seq: e.seq,
+                hash: e.hash,
             })
             .collect())
     }
 
-    pub fn save_fingerprints(&mut self, v: &[(i64, Hash)]) -> Result<()> {
+    /// `checked` is the time of the read, or 0 when the disk has no label to prove which it is.
+    pub fn save_fingerprints(&mut self, v: &[(i64, Hash)], checked: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         {
-            let mut st = tx.prepare("UPDATE entries SET hash=?2 WHERE id=?1")?;
+            let mut st = tx.prepare("UPDATE entries SET hash=?2, checked=?3 WHERE id=?1")?;
             for (id, h) in v {
-                st.execute(params![id, &h[..]])?;
+                st.execute(params![id, &h[..], checked])?;
             }
         }
         tx.commit()?;
         Ok(())
     }
 
-    pub fn set_fingerprint_problems(&mut self, drive: i64, v: &[(String, String)]) -> Result<()> {
+    pub fn set_check_from(&self, drive: i64, from: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE drives SET check_from=?2 WHERE id=?1",
+            params![drive, from],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the problems of one kind: "fingerprint" or "check".
+    pub fn set_problems(&mut self, drive: i64, kind: &str, v: &[(String, String)]) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute(
-            "DELETE FROM problems WHERE drive=?1 AND kind='fingerprint'",
-            [drive],
+            "DELETE FROM problems WHERE drive=?1 AND kind=?2",
+            params![drive, kind],
         )?;
         for (path, msg) in v {
             tx.execute(
-                "INSERT INTO problems VALUES(?1,'fingerprint',?2,?3)",
-                params![drive, path, msg],
+                "INSERT INTO problems VALUES(?1,?2,?3,?4)",
+                params![drive, kind, path, msg],
             )?;
         }
         tx.commit()?;
@@ -669,6 +888,20 @@ impl Catalog {
             .optional()?)
     }
 
+    pub(crate) fn entries_where(
+        &self,
+        cond: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<Entry>> {
+        let mut st = self
+            .db
+            .prepare_cached(&format!("SELECT {ENTRY} FROM entries e WHERE {cond}"))?;
+        let v = st
+            .query_map(args, entry)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
     /// The folders above an entry, outermost first.
     pub fn ancestors(&self, id: i64) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
@@ -725,7 +958,7 @@ impl Catalog {
         ))?;
         let hits: Vec<(Entry, String)> = st
             .query_map(rusqlite::params_from_iter(&words), |r| {
-                Ok((entry(r)?, r.get(12)?))
+                Ok((entry(r)?, r.get(13)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut found = Vec::with_capacity(hits.len());
@@ -811,6 +1044,7 @@ impl Catalog {
                             drive: d.id,
                             drive_name: d.name.clone(),
                             name: e.name.clone(),
+                            role: d.role,
                             entry: Some(e),
                         });
                     }
@@ -821,6 +1055,7 @@ impl Catalog {
                         drive: d.id,
                         drive_name: d.name.clone(),
                         name,
+                        role: d.role,
                         entry: None,
                     });
                 }
@@ -976,6 +1211,7 @@ fn insert(
     i: usize,
     n: &Node,
     hash: Option<Hash>,
+    checked: i64,
 ) -> Result<()> {
     st.execute(params![
         base + i as i64,
@@ -990,6 +1226,7 @@ fn insert(
         n.incomplete,
         n.sig.as_ref().map(|s| &s[..]),
         hash.as_ref().map(|h| &h[..]),
+        checked,
     ])?;
     Ok(())
 }
@@ -1000,9 +1237,13 @@ fn status(places: &[Place]) -> (Copies, bool) {
         return (Copies::NotScanned, false);
     }
     let mut by_hash: HashMap<Hash, HashSet<i64>> = HashMap::new();
-    for e in &scanned {
-        if let Some(h) = e.hash {
-            by_hash.entry(h).or_default().insert(e.drive);
+    for p in places {
+        if let Some((e, h)) = p.entry.as_ref().and_then(|e| Some((e, e.hash?))) {
+            let on = by_hash.entry(h).or_default();
+            // Only backup drives count as copies.
+            if p.role == Role::Backup {
+                on.insert(e.drive);
+            }
         }
     }
     let sigs: HashSet<_> = scanned.iter().map(|e| e.sig).collect();
@@ -1048,7 +1289,8 @@ impl Catalog {
     /// How many drives hold an identical copy of each entry (by fingerprint).
     pub fn copies_of(&self, entries: &[Entry]) -> Result<HashMap<i64, usize>> {
         let mut st = self.db.prepare_cached(
-            "SELECT COUNT(DISTINCT drive) FROM entries WHERE hash=?1 AND size=?2",
+            "SELECT COUNT(DISTINCT e.drive) FROM entries e JOIN drives d ON d.id=e.drive
+             WHERE e.hash=?1 AND e.size=?2 AND d.role='backup'",
         )?;
         let mut out = HashMap::new();
         for e in entries {

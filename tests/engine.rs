@@ -52,6 +52,13 @@ impl T {
         fs::create_dir_all(&p).unwrap();
         p
     }
+    fn vol(&self, name: &str) -> volumes::Volume {
+        volumes::Volume {
+            id: format!("test:{name}"),
+            disk: format!("disk:{name}"),
+            ..volumes::folder(&self.drive(name))
+        }
+    }
     fn cat(&self) -> Catalog {
         Catalog::open(&self.db()).unwrap()
     }
@@ -60,7 +67,7 @@ impl T {
         run_scan(
             &self.db(),
             id,
-            &volumes::folder(&self.drive(name)),
+            &self.vol(name),
             &Default::default(),
             &AtomicBool::new(false),
         )
@@ -71,7 +78,7 @@ impl T {
         run_fingerprint(
             &self.db(),
             id,
-            &self.drive(name),
+            &self.vol(name),
             &Default::default(),
             &Default::default(),
             &AtomicBool::new(false),
@@ -367,7 +374,7 @@ fn stopping_a_fingerprint_keeps_finished_files() {
     run_fingerprint(
         &t.db(),
         id,
-        &t.drive("Backup01 A"),
+        &t.vol("Backup01 A"),
         &progress,
         &Default::default(),
         &cancel,

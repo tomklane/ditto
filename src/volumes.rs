@@ -1,5 +1,6 @@
 //! What's plugged in right now, and how to recognise it later.
 
+use crate::disk;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -14,12 +15,16 @@ pub struct Volume {
     pub id: String,
     /// The disk the computer runs from.
     pub system: bool,
+    /// The ID in DITTO's label file, if the disk has one.
+    pub label_id: String,
+    /// The physical drive, so two partitions on one drive are never counted as two.
+    pub disk: String,
 }
 
 /// Looks up mounted drives. Keeps slow ID lookups between calls while a drive stays mounted.
 #[derive(Default)]
 pub struct Finder {
-    ids: HashMap<(PathBuf, u64, String), String>,
+    ids: HashMap<(PathBuf, u64, String), (String, String)>,
 }
 
 impl Finder {
@@ -52,14 +57,17 @@ impl Finder {
                     .unwrap_or_else(|| m.trim_end_matches(['\\', '/']).to_string());
             }
             let key = (mount.clone(), d.total_space(), label.clone());
-            let id = self
-                .ids
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| volume_id(&mount).unwrap_or_default());
-            keep.insert(key, id.clone());
+            let (id, disk) = self.ids.get(&key).cloned().unwrap_or_else(|| {
+                (
+                    volume_id(&mount).unwrap_or_default(),
+                    disk::physical(&mount),
+                )
+            });
+            keep.insert(key, (id.clone(), disk.clone()));
             out.push(Volume {
                 system: is_system(&mount),
+                label_id: disk::read_label(&mount).map(|l| l.id).unwrap_or_default(),
+                disk,
                 mount,
                 label,
                 fs: d.file_system().to_string_lossy().into_owned(),
@@ -73,6 +81,15 @@ impl Finder {
         out.sort_by(|a, b| (a.system, &a.mount).cmp(&(b.system, &b.mount)));
         out
     }
+}
+
+/// Free space right now.
+pub fn free(mount: &Path) -> Option<u64> {
+    sysinfo::Disks::new_with_refreshed_list()
+        .list()
+        .iter()
+        .find(|d| d.mount_point() == mount)
+        .map(|d| d.available_space())
 }
 
 fn is_system(mount: &Path) -> bool {
@@ -146,5 +163,7 @@ pub fn folder(path: &Path) -> Volume {
         free: 0,
         id: format!("folder:{}", path.display()),
         system: false,
+        label_id: String::new(),
+        disk: String::new(),
     }
 }

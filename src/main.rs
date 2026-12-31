@@ -105,7 +105,7 @@ fn cli(args: &[String]) -> Result<()> {
         let r = if args.iter().any(|a| a == "--index") {
             jobs::run_scan(&path, drive, &vol, &p, &c)?
         } else {
-            jobs::run_fingerprint(&path, drive, &root, &p, &t, &c)?
+            jobs::run_fingerprint(&path, drive, &vol, &p, &t, &c)?
         };
         match r {
             Outcome::Scanned {
