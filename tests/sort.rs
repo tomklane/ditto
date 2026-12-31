@@ -175,6 +175,20 @@ fn backup_drives_and_system_folders_are_refused() {
     }
     put(&home, "Downloads/job/x.wav", b"x");
     assert_eq!(no(&home.join("Downloads/job")).unwrap(), None);
+    // A project folder may have the same name as a system one.
+    for p in [
+        home.join("Projects/Library/job"),
+        t.drive("New disk").join("System/Applications/job"),
+    ] {
+        put(&p, "x.wav", b"x");
+        assert_eq!(no(&p).unwrap(), None, "{}", p.display());
+    }
+    // Nothing of the computer's own.
+    #[cfg(windows)]
+    let own = "C:\\Windows\\System32";
+    #[cfg(not(windows))]
+    let own = "/usr/bin";
+    assert!(no(Path::new(own)).unwrap().is_some());
     drop(l);
 }
 

@@ -115,20 +115,49 @@ pub fn refused(catalog: &Path, source: &Path, around: &Around) -> Result<Option<
             ));
         }
     }
-    let system = [
-        "windows",
-        "program files",
-        "program files (x86)",
-        "programdata",
-        "appdata",
-        "library",
-        "applications",
-        "system",
-    ];
-    let inside_system = real.components().any(|c| {
-        let c = c.as_os_str().to_string_lossy().to_lowercase();
-        system.contains(&c.as_str())
-    });
+    let names = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().to_lowercase()),
+                _ => None,
+            })
+            .collect()
+    };
+    // Only where the system keeps them: a project folder can have any of these names.
+    let top: &[&str] = if cfg!(windows) {
+        &[
+            "windows",
+            "program files",
+            "program files (x86)",
+            "programdata",
+        ]
+    } else {
+        &[
+            "system",
+            "library",
+            "applications",
+            "usr",
+            "etc",
+            "bin",
+            "opt",
+        ]
+    };
+    let at_top = names(&real)
+        .first()
+        .is_some_and(|n| top.contains(&n.as_str()));
+    let in_home = home
+        .as_ref()
+        .and_then(|h| real.strip_prefix(h).ok())
+        .map(names)
+        .is_some_and(|n| match n.first().map(String::as_str) {
+            Some("appdata") => true,
+            // Cloud drives are kept in here too, and those are the person's own.
+            Some("library") => !n
+                .get(1)
+                .is_some_and(|x| x == "mobile documents" || x == "cloudstorage"),
+            _ => false,
+        });
+    let inside_system = at_top || in_home;
     if inside_system || catalog.starts_with(&real) || catalog.starts_with(source) {
         return Ok(Some(
             "This folder belongs to your computer or to a program, so DITTO leaves it alone".into(),
