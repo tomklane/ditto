@@ -321,8 +321,12 @@ fn what_cannot_be_copied_is_reported() {
     {
         put(&src, "Scene 4: take 2.mov", b"x");
         std::os::unix::fs::symlink("/etc", src.join("elsewhere")).unwrap();
-        fs::write(src.join("Case.txt"), b"1").unwrap();
-        fs::write(src.join("case.txt"), b"2").unwrap();
+    }
+    // Most Mac and Windows disks can't hold both of these.
+    #[cfg(target_os = "linux")]
+    {
+        put(&src, "Case.txt", b"1");
+        put(&src, "case.txt", b"2");
     }
     t.backup_drive("Backup19 A");
     let r = go(&t, &src, &["Backup19 A"], None).unwrap();

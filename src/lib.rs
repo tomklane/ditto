@@ -9,6 +9,7 @@ pub mod delete;
 pub mod disk;
 pub mod fingerprint;
 pub mod jobs;
+pub mod reorg;
 pub mod safety;
 pub mod scan;
 pub mod sheet;

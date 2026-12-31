@@ -146,6 +146,8 @@ pub struct Found {
     pub drive_name: String,
     /// The folder it's in.
     pub folder: String,
+    /// What it was called before its project was reorganized, when that's why it was found.
+    pub was: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -965,6 +967,7 @@ impl Catalog {
         let mut found = Vec::with_capacity(hits.len());
         for (entry, drive_name) in hits {
             found.push(Found {
+                was: String::new(),
                 folder: self.folder_of(entry.id)?,
                 entry,
                 drive_name,
@@ -980,6 +983,23 @@ impl Catalog {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let plain: Vec<String> = text.split_whitespace().map(String::from).collect();
+        for (drive, path, was) in self.old_names(&plain, limit)? {
+            let Some(entry) = self.entry_at(drive, &path)? else {
+                continue;
+            };
+            if found.iter().any(|f| f.entry.id == entry.id) {
+                continue;
+            }
+            found.push(Found {
+                was,
+                folder: self.folder_of(entry.id)?,
+                drive_name: self
+                    .db
+                    .query_row("SELECT name FROM drives WHERE id=?1", [drive], |r| r.get(0))?,
+                entry,
+            });
+        }
         Ok((found, listed))
     }
 
@@ -1183,6 +1203,7 @@ impl Catalog {
             let mut found = Vec::new();
             for e in v {
                 found.push(Found {
+                was: String::new(),
                     folder: self.folder_of(e.id)?,
                     drive_name: names.get(&e.drive).cloned().unwrap_or_default(),
                     entry: e.clone(),
@@ -1346,6 +1367,7 @@ impl Catalog {
         for (entry, sure) in out {
             v.push((
                 Found {
+                was: String::new(),
                     folder: self.folder_of(entry.id)?,
                     drive_name: names.get(&entry.drive).cloned().unwrap_or_default(),
                     entry,
