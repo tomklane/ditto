@@ -83,26 +83,56 @@ impl T {
     }
 }
 
-/// Everything about a drive that must never change: names, contents, times.
-fn snapshot(root: &Path) -> Vec<(String, Vec<u8>, SystemTime)> {
+type Snapshot = Vec<(String, u64, u128, SystemTime)>;
+
+/// Everything about a drive that must never change: names, sizes, contents, times.
+fn snapshot(root: &Path) -> Snapshot {
     let mut v: Vec<_> = walkdir::WalkDir::new(root)
         .into_iter()
         .map(|e| {
             let e = e.unwrap();
-            let m = e.metadata().unwrap();
+            // Asks for the file itself: Windows can give out-of-date times in folder listings.
+            let m = fs::metadata(e.path()).unwrap();
+            let (len, sum) = if m.is_file() {
+                let b = fs::read(e.path()).unwrap();
+                (m.len(), xxhash_rust::xxh3::xxh3_128(&b))
+            } else {
+                (0, 0)
+            };
             (
                 e.path().display().to_string(),
-                if m.is_file() {
-                    fs::read(e.path()).unwrap()
-                } else {
-                    vec![]
-                },
+                len,
+                sum,
                 m.modified().unwrap(),
             )
         })
         .collect();
     v.sort();
     v
+}
+
+/// Waits until the system has finished recording the test's own writes.
+fn settled(root: &Path) -> Snapshot {
+    let mut last = snapshot(root);
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = snapshot(root);
+        if now == last {
+            return now;
+        }
+        last = now;
+    }
+    panic!("the test drive never settled");
+}
+
+fn differences(a: &Snapshot, b: &Snapshot) -> Vec<String> {
+    let only = |x: &Snapshot, y: &Snapshot, when: &str| -> Vec<String> {
+        x.iter()
+            .filter(|i| !y.contains(i))
+            .map(|i| format!("{when} {i:?}"))
+            .collect()
+    };
+    [only(a, b, "before"), only(b, a, "after")].concat()
 }
 
 fn sample(t: &T, drive: &str) {
@@ -133,18 +163,15 @@ fn sample(t: &T, drive: &str) {
 fn totals_match_and_nothing_on_the_drive_changes() {
     let t = T::new();
     sample(&t, "Backup01 A");
-    let before = snapshot(&t.drive("Backup01 A"));
+    let before = settled(&t.drive("Backup01 A"));
     let Outcome::Scanned { files, size, .. } = t.scan("Backup01 A") else {
         panic!()
     };
     assert_eq!(files, 2 + 24 + 1);
     assert_eq!(size, 1_500_000 + 1_200_000 + 24 * 5000 + 5);
     t.fingerprint("Backup01 A");
-    assert_eq!(
-        before,
-        snapshot(&t.drive("Backup01 A")),
-        "the drive was changed"
-    );
+    let changed = differences(&before, &settled(&t.drive("Backup01 A")));
+    assert!(changed.is_empty(), "the drive was changed: {changed:#?}");
 
     let c = t.cat();
     let d = &c.drives().unwrap()[0];
