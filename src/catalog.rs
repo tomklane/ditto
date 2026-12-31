@@ -994,9 +994,11 @@ impl Catalog {
             found.push(Found {
                 was,
                 folder: self.folder_of(entry.id)?,
-                drive_name: self
-                    .db
-                    .query_row("SELECT name FROM drives WHERE id=?1", [drive], |r| r.get(0))?,
+                drive_name: self.db.query_row(
+                    "SELECT name FROM drives WHERE id=?1",
+                    [drive],
+                    |r| r.get(0),
+                )?,
                 entry,
             });
         }
@@ -1203,7 +1205,7 @@ impl Catalog {
             let mut found = Vec::new();
             for e in v {
                 found.push(Found {
-                was: String::new(),
+                    was: String::new(),
                     folder: self.folder_of(e.id)?,
                     drive_name: names.get(&e.drive).cloned().unwrap_or_default(),
                     entry: e.clone(),
@@ -1367,7 +1369,7 @@ impl Catalog {
         for (entry, sure) in out {
             v.push((
                 Found {
-                was: String::new(),
+                    was: String::new(),
                     folder: self.folder_of(entry.id)?,
                     drive_name: names.get(&entry.drive).cloned().unwrap_or_default(),
                     entry,

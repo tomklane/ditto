@@ -42,62 +42,220 @@ const NAMES: &[(&str, &[&str])] = &[
     (
         "01_cam_orig",
         &[
-            "camorig", "cameraoriginals", "cameraoriginal", "camera", "cameras", "cam", "footage",
-            "raw", "rawfootage", "originals", "ocf", "ocn", "rushes", "media", "video", "videos",
-            "clips", "card", "cards", "gopro", "drone", "cameracards",
+            "camorig",
+            "cameraoriginals",
+            "cameraoriginal",
+            "camera",
+            "cameras",
+            "cam",
+            "footage",
+            "raw",
+            "rawfootage",
+            "originals",
+            "ocf",
+            "ocn",
+            "rushes",
+            "media",
+            "video",
+            "videos",
+            "clips",
+            "card",
+            "cards",
+            "gopro",
+            "drone",
+            "cameracards",
         ],
     ),
-    ("02_cam_orig_trim", &["camorigtrim", "trimmed", "consolidated", "mediamanaged"]),
+    (
+        "02_cam_orig_trim",
+        &["camorigtrim", "trimmed", "consolidated", "mediamanaged"],
+    ),
     (
         "03_audio",
         &[
-            "audio", "sound", "music", "sfx", "vo", "voiceover", "mix", "mixes", "wav", "wavs",
-            "soundmix", "productionaudio", "score", "songs", "foley",
+            "audio",
+            "sound",
+            "music",
+            "sfx",
+            "vo",
+            "voiceover",
+            "mix",
+            "mixes",
+            "wav",
+            "wavs",
+            "soundmix",
+            "productionaudio",
+            "score",
+            "songs",
+            "foley",
         ],
     ),
     (
         "04_editorial",
         &[
-            "editorial", "edit", "edits", "premiere", "premierepro", "avid", "finalcut", "fcp",
-            "fcpx", "xml", "xmls", "edl", "edls", "aaf", "aafs", "conform", "turnover",
-            "turnovers", "offline", "projectfiles", "references", "reference", "refs", "ref",
+            "editorial",
+            "edit",
+            "edits",
+            "premiere",
+            "premierepro",
+            "avid",
+            "finalcut",
+            "fcp",
+            "fcpx",
+            "xml",
+            "xmls",
+            "edl",
+            "edls",
+            "aaf",
+            "aafs",
+            "conform",
+            "turnover",
+            "turnovers",
+            "offline",
+            "projectfiles",
+            "references",
+            "reference",
+            "refs",
+            "ref",
         ],
     ),
     (
         "05_resolve",
         &[
-            "resolve", "davinci", "davinciresolve", "drp", "drps", "grade", "grades", "color",
-            "colour", "lut", "luts", "powergrades", "colorgrade",
+            "resolve",
+            "davinci",
+            "davinciresolve",
+            "drp",
+            "drps",
+            "grade",
+            "grades",
+            "color",
+            "colour",
+            "lut",
+            "luts",
+            "powergrades",
+            "colorgrade",
         ],
     ),
     (
         "06_graphics",
         &[
-            "graphics", "gfx", "logo", "logos", "art", "artwork", "design", "photoshop",
-            "illustrator", "assets", "brand", "branding",
+            "graphics",
+            "gfx",
+            "logo",
+            "logos",
+            "art",
+            "artwork",
+            "design",
+            "photoshop",
+            "illustrator",
+            "assets",
+            "brand",
+            "branding",
         ],
     ),
-    ("07_titles", &["titles", "title", "credits", "lowerthirds", "supers", "subtitles", "captions"]),
+    (
+        "07_titles",
+        &[
+            "titles",
+            "title",
+            "credits",
+            "lowerthirds",
+            "supers",
+            "subtitles",
+            "captions",
+        ],
+    ),
     (
         "08_vfx",
-        &["vfx", "comp", "comps", "aftereffects", "ae", "nuke", "fusion", "plates", "cg", "3d"],
+        &[
+            "vfx",
+            "comp",
+            "comps",
+            "aftereffects",
+            "ae",
+            "nuke",
+            "fusion",
+            "plates",
+            "cg",
+            "3d",
+        ],
     ),
-    ("09_renders", &["renders", "render", "prerenders", "intermediates", "cache", "proxies", "proxy"]),
-    ("10_stills", &["stills", "still", "frames", "grabs", "framegrabs", "screengrabs", "bts", "photos", "photo"]),
-    ("11_exports", &["exports", "export", "output", "outputs", "out"]),
+    (
+        "09_renders",
+        &[
+            "renders",
+            "render",
+            "prerenders",
+            "intermediates",
+            "cache",
+            "proxies",
+            "proxy",
+        ],
+    ),
+    (
+        "10_stills",
+        &[
+            "stills",
+            "still",
+            "frames",
+            "grabs",
+            "framegrabs",
+            "screengrabs",
+            "bts",
+            "photos",
+            "photo",
+        ],
+    ),
+    (
+        "11_exports",
+        &["exports", "export", "output", "outputs", "out"],
+    ),
     (
         "11_exports/final",
         &[
-            "final", "finals", "master", "masters", "deliverables", "deliverable", "delivery",
-            "deliveries", "delivered",
+            "final",
+            "finals",
+            "master",
+            "masters",
+            "deliverables",
+            "deliverable",
+            "delivery",
+            "deliveries",
+            "delivered",
         ],
     ),
-    ("11_exports/review", &["review", "reviews", "wip", "drafts", "draft", "dailies", "forreview", "approvals"]),
+    (
+        "11_exports/review",
+        &[
+            "review",
+            "reviews",
+            "wip",
+            "drafts",
+            "draft",
+            "dailies",
+            "forreview",
+            "approvals",
+        ],
+    ),
     (
         "12_documents",
         &[
-            "documents", "document", "docs", "doc", "paperwork", "script", "scripts", "notes",
-            "contracts", "releases", "callsheets", "schedule", "invoices", "admin", "legal",
+            "documents",
+            "document",
+            "docs",
+            "doc",
+            "paperwork",
+            "script",
+            "scripts",
+            "notes",
+            "contracts",
+            "releases",
+            "callsheets",
+            "schedule",
+            "invoices",
+            "admin",
+            "legal",
             "treatment",
         ],
     ),
@@ -106,17 +264,47 @@ const NAMES: &[(&str, &[&str])] = &[
 /// File types that belong in one place wherever they turn up. Movie files don't: a .mov can be a
 /// camera original, a render or a final.
 const TYPES: &[(&str, &[&str])] = &[
-    ("01_cam_orig", &["r3d", "ari", "arx", "braw", "crm", "rdc", "nev", "mts", "m2ts", "insv", "lrv"]),
-    ("03_audio", &["wav", "aif", "aiff", "mp3", "m4a", "flac", "caf", "ptx", "ptf"]),
+    (
+        "01_cam_orig",
+        &[
+            "r3d", "ari", "arx", "braw", "crm", "rdc", "nev", "mts", "m2ts", "insv", "lrv",
+        ],
+    ),
+    (
+        "03_audio",
+        &[
+            "wav", "aif", "aiff", "mp3", "m4a", "flac", "caf", "ptx", "ptf",
+        ],
+    ),
     (
         "04_editorial",
-        &["prproj", "xml", "fcpxml", "fcpxmld", "edl", "aaf", "otio", "otioz", "avb", "avp", "ale"],
+        &[
+            "prproj", "xml", "fcpxml", "fcpxmld", "edl", "aaf", "otio", "otioz", "avb", "avp",
+            "ale",
+        ],
     ),
-    ("05_resolve", &["drp", "dra", "drx", "drt", "cube", "dctl", "drb"]),
-    ("06_graphics", &["psd", "ai", "eps", "svg", "indd", "ttf", "otf"]),
+    (
+        "05_resolve",
+        &["drp", "dra", "drx", "drt", "cube", "dctl", "drb"],
+    ),
+    (
+        "06_graphics",
+        &["psd", "ai", "eps", "svg", "indd", "ttf", "otf"],
+    ),
     ("07_titles", &["srt", "vtt", "ass", "scc"]),
-    ("08_vfx", &["aep", "aet", "nk", "comp", "blend", "c4d", "obj", "fbx", "abc"]),
-    ("12_documents", &["pdf", "doc", "docx", "txt", "rtf", "xls", "xlsx", "csv", "pages", "numbers", "key", "pptx", "md"]),
+    (
+        "08_vfx",
+        &[
+            "aep", "aet", "nk", "comp", "blend", "c4d", "obj", "fbx", "abc",
+        ],
+    ),
+    (
+        "12_documents",
+        &[
+            "pdf", "doc", "docx", "txt", "rtf", "xls", "xlsx", "csv", "pages", "numbers", "key",
+            "pptx", "md",
+        ],
+    ),
 ];
 
 /// One file or folder that moves as a whole.
@@ -292,10 +480,9 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
     };
     let mut goes: HashMap<&str, Vec<&Unit>> = HashMap::new();
     for u in &plan.units {
-        let to = u
-            .to
-            .as_deref()
-            .with_context(|| format!("Choose where {} goes", u.from))?;
+        let to =
+            u.to.as_deref()
+                .with_context(|| format!("Choose where {} goes", u.from))?;
         if !FOLDERS.contains(&to) {
             bail!("{to} isn't one of the standard folders");
         }
@@ -311,9 +498,9 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
             .iter()
             .find(|u| u.is_dir && u.from == *to)
             .or_else(|| {
-                let mut c = v
-                    .iter()
-                    .filter(|u| u.is_dir && by_name(u.from.rsplit('/').next().unwrap()) == Some(to));
+                let mut c = v.iter().filter(|u| {
+                    u.is_dir && by_name(u.from.rsplit('/').next().unwrap()) == Some(to)
+                });
                 let one = c.next();
                 // Two folders with the same meaning are kept apart inside it.
                 one.filter(|_| c.next().is_none())
@@ -472,11 +659,12 @@ pub fn apply(
         "INSERT OR IGNORE INTO reorgs(id,at,project,plan) VALUES(?1,?2,?3,?4)",
         params![id, now(), plan.project, serde_json::to_string(plan)?],
     )?;
-    let journal: String = list
-        .iter()
-        .map(|(a, b)| format!("{a}\t{b}\n"))
-        .collect();
-    let file = vol.mount.join(OWN_DIR).join("moves").join(format!("{id}.txt"));
+    let journal: String = list.iter().map(|(a, b)| format!("{a}\t{b}\n")).collect();
+    let file = vol
+        .mount
+        .join(OWN_DIR)
+        .join("moves")
+        .join(format!("{id}.txt"));
     disk::write_small(&file, journal.as_bytes())?;
 
     let r = move_all(&mut cat, id, drive, vol, &list, progress);
@@ -803,7 +991,10 @@ pub fn undo(
     // Both ends are looked at first, so a half-finished run can be undone too.
     for (old, new) in &list {
         let (o, n) = (vol.mount.join(old), vol.mount.join(new));
-        if fs::symlink_metadata(&n).is_ok() && fs::symlink_metadata(&o).is_ok() && !inside_another(&list, old) {
+        if fs::symlink_metadata(&n).is_ok()
+            && fs::symlink_metadata(&o).is_ok()
+            && !inside_another(&list, old)
+        {
             bail!("Nothing was moved. There is something new at {old}");
         }
     }
@@ -839,10 +1030,7 @@ pub fn undo(
     remove_empty_new(vol, &list);
     crate::backup::rescan(&mut cat, drive, vol)?;
     res.context("One move failed. The rest can still be undone")?;
-    cat.log(
-        "Undone",
-        &format!("{} on {}", r.plan.project, d.name),
-    )?;
+    cat.log("Undone", &format!("{} on {}", r.plan.project, d.name))?;
     recheck(
         &mut cat,
         drive,
@@ -900,7 +1088,10 @@ mod tests {
             ("p/Footage".to_string(), "n/01_cam_orig".to_string()),
             ("p/x.wav".to_string(), "n/03_audio/x.wav".to_string()),
         ];
-        assert_eq!(follow(&m, "p/Footage/A/1.mov").as_deref(), Some("n/01_cam_orig/A/1.mov"));
+        assert_eq!(
+            follow(&m, "p/Footage/A/1.mov").as_deref(),
+            Some("n/01_cam_orig/A/1.mov")
+        );
         assert_eq!(follow(&m, "p/Footage2/1.mov"), None);
         assert_eq!(back(&m, "n/01_cam_orig/A/1.mov"), "p/Footage/A/1.mov");
         assert_eq!(back(&m, "n/03_audio/x.wav"), "p/x.wav");

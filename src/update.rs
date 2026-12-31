@@ -8,6 +8,7 @@
 //!    - Linux: the binary is atomically replaced.
 //! 4. `relaunch` starts the new version; the caller then quits.
 
+use crate::signing;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -55,6 +56,9 @@ pub struct Asset {
     pub url: String,
     pub size: u64,
     pub sha256: Option<String>,
+    pub version: String,
+    /// Where to download its signature.
+    pub signature: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -116,11 +120,19 @@ pub fn parse_release(json: &str, current: &str) -> Result<Option<Release>> {
     if r.draft || r.prerelease || !is_newer(&r.tag_name, current) {
         return Ok(None);
     }
+    let version = r.tag_name.trim_start_matches(['v', 'V']).to_string();
+    let signature = r
+        .assets
+        .iter()
+        .find(|a| a.name == format!("{}.sig", asset_name()))
+        .map(|a| a.browser_download_url.clone());
     let asset = r
         .assets
         .into_iter()
         .find(|a| a.name == asset_name())
         .map(|a| Asset {
+            version: version.clone(),
+            signature,
             name: a.name,
             url: a.browser_download_url,
             size: a.size,
@@ -129,7 +141,7 @@ pub fn parse_release(json: &str, current: &str) -> Result<Option<Release>> {
                 .and_then(|d| d.strip_prefix("sha256:").map(|s| s.to_ascii_lowercase())),
         });
     Ok(Some(Release {
-        version: r.tag_name.trim_start_matches(['v', 'V']).to_string(),
+        version,
         notes: r.body.unwrap_or_default().replace("\r\n", "\n"),
         page: r.html_url.unwrap_or_else(releases_page),
         asset,
@@ -202,12 +214,28 @@ pub fn download(
         let _ = fs::remove_file(&dest);
         bail!("download was incomplete ({got} of {} bytes)", asset.size);
     }
-    if let Some(want) = &asset.sha256 {
-        let have = hex(&hasher.finalize());
-        if &have != want {
-            let _ = fs::remove_file(&dest);
-            bail!("download is corrupt (checksum mismatch)");
-        }
+    let have = hex(&hasher.finalize());
+    if asset.sha256.as_ref().is_some_and(|want| *want != have) {
+        let _ = fs::remove_file(&dest);
+        bail!("download is corrupt (checksum mismatch)");
+    }
+    let signature = match &asset.signature {
+        Some(url) if !signing::TRUSTED.trim().is_empty() => agent()
+            .get(url)
+            .call()
+            .ok()
+            .and_then(|r| r.into_string().ok()),
+        _ => None,
+    };
+    if let Err(e) = signing::verify(
+        signing::TRUSTED,
+        &asset.version,
+        &asset.name,
+        &have,
+        signature.as_deref(),
+    ) {
+        let _ = fs::remove_file(&dest);
+        return Err(e);
     }
     Ok(dest)
 }

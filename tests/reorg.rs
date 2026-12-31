@@ -149,13 +149,20 @@ fn one_disk_at_a_time_and_every_file_survives() {
     }
     // Disk B wasn't touched, and the project still has two checked copies.
     assert_eq!(contents(&b.join(P)), was);
-    assert_eq!(reorg::blocked(&t.cat(), t.id("Backup19 B"), P).unwrap(), None);
+    assert_eq!(
+        reorg::blocked(&t.cat(), t.id("Backup19 B"), P).unwrap(),
+        None
+    );
 
     // The old names still find it.
     let (found, _) = t.cat().search("footage", 50).unwrap();
-    assert!(found.iter().any(|f| f.was == "Harbor Lights/Footage" && f.entry.name == "01_cam_orig"));
+    assert!(found
+        .iter()
+        .any(|f| f.was == "Harbor Lights/Footage" && f.entry.name == "01_cam_orig"));
     let (found, _) = t.cat().search("harbor lights", 50).unwrap();
-    assert!(found.iter().any(|f| f.entry.name == "2024-03_harbor_lights"));
+    assert!(found
+        .iter()
+        .any(|f| f.entry.name == "2024-03_harbor_lights"));
 
     // Then disk B.
     apply(&t, &p, "Backup19 B").unwrap();
@@ -171,7 +178,10 @@ fn one_disk_at_a_time_and_every_file_survives() {
         assert!(!t.drive(d).join("2024-03_harbor_lights").exists());
     }
     assert!(t.cat().reorgs().unwrap().is_empty());
-    assert_eq!(reorg::blocked(&t.cat(), t.id("Backup19 B"), P).unwrap(), None);
+    assert_eq!(
+        reorg::blocked(&t.cat(), t.id("Backup19 B"), P).unwrap(),
+        None
+    );
     assert!(undo(&t, "Backup19 A").is_err());
 }
 
@@ -226,7 +236,10 @@ fn a_failed_move_puts_everything_back() {
         b"in the way"
     );
     assert!(t.cat().reorgs().unwrap().is_empty());
-    assert_eq!(reorg::blocked(&t.cat(), t.id("Backup19 A"), P).unwrap(), None);
+    assert_eq!(
+        reorg::blocked(&t.cat(), t.id("Backup19 A"), P).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -264,7 +277,10 @@ fn plans_that_would_lose_something_are_refused() {
     t.scan("Backup19 A");
     let mut p = good.clone();
     p.new_name = "taken".into();
-    assert!(reorg::moves(&t.cat(), a, &p).unwrap_err().to_string().contains("already a folder"));
+    assert!(reorg::moves(&t.cat(), a, &p)
+        .unwrap_err()
+        .to_string()
+        .contains("already a folder"));
 }
 
 #[test]
