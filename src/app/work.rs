@@ -7,12 +7,14 @@ use ditto::jobs::Work;
 use ditto::mcp::{self, Suggestion};
 use ditto::reorg::{self, Plan};
 use ditto::{resolve, safety};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// What the three screens are showing.
 #[derive(Default)]
 pub(super) struct State {
     pub sources: Vec<PathBuf>,
+    /// Sources whose copy gets a new layout.
+    pub sorted: HashMap<PathBuf, SortPlan>,
     pub targets: HashSet<i64>,
     pub report: Option<Report>,
     pub runs: Vec<Run>,
@@ -25,9 +27,22 @@ pub(super) struct State {
     pub reorg: Option<Reorg>,
 }
 
+/// How to sort the copy of one source.
+#[derive(Clone)]
+pub(super) struct SortPlan {
+    /// The small index the plan was made with.
+    db: PathBuf,
+    drive: i64,
+    plan: Plan,
+}
+
 pub(super) struct Reorg {
     id: String,
     drive: i64,
+    /// The index the plan is about: DITTO's own, or a small one made for a copy.
+    db: PathBuf,
+    /// Only the copy of this folder is sorted.
+    copying: Option<PathBuf>,
     pub plan: Plan,
     moves: Result<Vec<(String, String)>, String>,
     /// Each drive with this project: (drive, name, state).
@@ -60,6 +75,11 @@ pub(super) enum Do {
     /// Export these from this library.
     Export(String, Vec<resolve::Pick>),
     BackUp,
+    /// Sort the copy of a source.
+    Sort(PathBuf),
+    UseSort,
+    /// Copy it with the folders it has.
+    KeepLayout(PathBuf),
     AddItem(PathBuf),
     RemoveItem(usize),
     ChooseItems(bool),
@@ -76,6 +96,11 @@ pub(super) enum Do {
     Apply(i64),
     Undo(i64),
     Relink(i64),
+}
+
+/// Small indexes made while sorting copies. DITTO's own, and cleared when it starts.
+pub(super) fn sorting_dir() -> PathBuf {
+    util::data_dir().join("sorting")
 }
 
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -104,7 +129,12 @@ fn strong(t: impl Into<String>) -> RichText {
 }
 
 /// The list of chosen files and folders, each with a way to take it off.
-fn chosen(ui: &mut Ui, v: &[PathBuf], on: bool) -> Option<usize> {
+fn chosen(
+    ui: &mut Ui,
+    v: &[PathBuf],
+    on: bool,
+    mut more: impl FnMut(&mut Ui, &PathBuf),
+) -> Option<usize> {
     let mut gone = None;
     for (i, p) in v.iter().enumerate() {
         ui.horizontal(|ui| {
@@ -116,6 +146,7 @@ fn chosen(ui: &mut Ui, v: &[PathBuf], on: bool) -> Option<usize> {
                 {
                     gone = Some(i);
                 }
+                more(ui, p);
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     let t = if *p == resolve::shared_folder() {
                         let n = walkdir::WalkDir::new(p)
@@ -221,7 +252,8 @@ impl App {
                 }
             }
             Do::RemoveSource(i) => {
-                self.work.sources.remove(i);
+                let p = self.work.sources.remove(i);
+                self.work.sorted.remove(&p);
                 self.work.report = None;
             }
             Do::ChooseSource => {
@@ -258,6 +290,41 @@ impl App {
                 );
             }
             Do::BackUp => self.back_up(),
+            Do::Sort(source) => {
+                if let Some(s) = self.work.sorted.get(&source).cloned() {
+                    self.show_sort(source, s);
+                    return;
+                }
+                let db = sorting_dir().join(format!("{}.db", ditto::disk::new_id()));
+                let name = source.display().to_string();
+                self.begin(Kind::Look, name, vec![], vec![], move |w| {
+                    if let Some(d) = db.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    let (drive, plan) = reorg::look(&source, &db, &w.cancel)?;
+                    Ok(Outcome::Looked(source, db, drive, plan))
+                });
+            }
+            Do::UseSort => {
+                if let Some(r) = self.work.reorg.take() {
+                    if let Some(source) = r.copying {
+                        self.work.sorted.insert(
+                            source,
+                            SortPlan {
+                                db: r.db,
+                                drive: r.drive,
+                                plan: r.plan,
+                            },
+                        );
+                    }
+                }
+                self.view = View::Backup;
+            }
+            Do::KeepLayout(source) => {
+                self.work.sorted.remove(&source);
+                self.work.reorg = None;
+                self.view = View::Backup;
+            }
             Do::AddItem(p) => {
                 self.view = View::Delete;
                 if !self.work.chosen.contains(&p) {
@@ -384,7 +451,9 @@ impl App {
             Do::Changed => self.refresh_reorg(false),
             Do::Split(i) => {
                 if let Some(r) = &mut self.work.reorg {
-                    let e = reorg::split(&self.cat, r.drive, &mut r.plan, i).err();
+                    let e = Catalog::open(&r.db)
+                        .and_then(|c| reorg::split(&c, r.drive, &mut r.plan, i))
+                        .err();
                     if let Some(e) = e {
                         self.fail(e);
                     }
@@ -495,6 +564,7 @@ impl App {
                     )
                 } else if good == r.drives.len() {
                     self.work.sources.clear();
+                    self.work.sorted.clear();
                     (
                         format!(
                             "{} backed up and checked on {}",
@@ -512,6 +582,15 @@ impl App {
             }
             Outcome::Reviewed(v) => {
                 self.work.verdicts = v.clone();
+                return None;
+            }
+            Outcome::Looked(source, db, drive, plan) => {
+                let s = SortPlan {
+                    db: db.clone(),
+                    drive: *drive,
+                    plan: plan.clone(),
+                };
+                self.show_sort(source.clone(), s);
                 return None;
             }
             Outcome::Held(v) => {
@@ -661,10 +740,24 @@ impl App {
             })
             .collect();
         let sources = self.work.sources.clone();
+        let mut sorted = HashMap::new();
+        for (p, s) in &self.work.sorted {
+            match Catalog::open(&s.db).and_then(|c| reorg::sorted(&c, s.drive, &s.plan)) {
+                Ok(x) => {
+                    sorted.insert(p.clone(), x);
+                }
+                Err(e) => {
+                    self.fail(format!("{}: {e:#}", p.display()));
+                    return;
+                }
+            }
+        }
         let mut name = sources
             .first()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
+            .and_then(|p| match sorted.get(p) {
+                Some(s) => Some(s.new_name.clone()),
+                None => p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            })
             .unwrap_or_else(|| "Backup".into());
         if sources.len() > 1 {
             name += &format!(" and {} more", sources.len() - 1);
@@ -682,6 +775,7 @@ impl App {
                 catalog: &cat,
                 name,
                 sources,
+                sorted,
                 targets,
                 mounted: plugged,
                 lanes: w.lanes.clone(),
@@ -755,7 +849,37 @@ impl App {
                                     .color(DIM),
                             );
                         }
-                        if let Some(i) = chosen(ui, &self.work.sources, !busy) {
+                        let looking = self.running(Kind::Look);
+                        let sorted = &self.work.sorted;
+                        let gone = chosen(ui, &self.work.sources, !busy, |ui, p| {
+                            if !p.is_dir() || *p == resolve::shared_folder() {
+                                return;
+                            }
+                            let s = sorted.get(p);
+                            let t = if s.is_some() {
+                                "Change…"
+                            } else {
+                                "Sort the copy…"
+                            };
+                            if ui
+                                .add_enabled(!looking, egui::Button::new(t).small())
+                                .on_hover_text(
+                                    "Puts the copy in the standard folders. The original isn't \
+                                     changed.",
+                                )
+                                .clicked()
+                            {
+                                todo.push(Todo::Work(Do::Sort(p.clone())));
+                            }
+                            if let Some(s) = s {
+                                ui.label(
+                                    RichText::new(format!("sorted into {}", s.plan.new_name))
+                                        .small()
+                                        .color(ACCENT),
+                                );
+                            }
+                        });
+                        if let Some(i) = gone {
                             todo.push(Todo::Work(Do::RemoveSource(i)));
                         }
                         ui.add_space(4.0);
@@ -928,7 +1052,7 @@ impl App {
                 card(ui, |ui| {
                     ui.label(strong("1. Choose, and see if it's safe"));
                     ui.add_space(4.0);
-                    if let Some(i) = chosen(ui, &self.work.chosen, !busy) {
+                    if let Some(i) = chosen(ui, &self.work.chosen, !busy, |_, _| {}) {
                         todo.push(Todo::Work(Do::RemoveItem(i)));
                     }
                     ui.add_space(4.0);
@@ -1110,6 +1234,8 @@ impl App {
                 self.work.reorg = Some(Reorg {
                     id,
                     drive,
+                    db: self.cat.path().to_owned(),
+                    copying: None,
                     plan,
                     started,
                     moves: Ok(vec![]),
@@ -1124,6 +1250,23 @@ impl App {
         }
     }
 
+    fn show_sort(&mut self, source: PathBuf, s: SortPlan) {
+        self.work.reorg = Some(Reorg {
+            id: ditto::disk::new_id(),
+            drive: s.drive,
+            db: s.db,
+            copying: Some(source),
+            plan: s.plan,
+            started: false,
+            moves: Ok(vec![]),
+            drives: vec![],
+            no: 0,
+            looking: true,
+        });
+        self.view = View::Reorganize;
+        self.refresh_reorg(true);
+    }
+
     /// Works the plan out again in the background. `all` also asks how every drive stands, which
     /// means looking at every file in the project.
     fn refresh_reorg(&mut self, all: bool) {
@@ -1132,12 +1275,10 @@ impl App {
         };
         r.no += 1;
         r.looking = true;
+        // A copy has no drives to look at.
+        let all = all && r.copying.is_none();
         let (no, id, drive, plan) = (r.no, r.id.clone(), r.drive, r.plan.clone());
-        let (tx, ctx, path) = (
-            self.tx.clone(),
-            self.ctx.clone(),
-            self.cat.path().to_owned(),
-        );
+        let (tx, ctx, path) = (self.tx.clone(), self.ctx.clone(), r.db.clone());
         std::thread::spawn(move || {
             let look = (|| -> Result<Look> {
                 let cat = Catalog::open(&path)?;
@@ -1201,11 +1342,19 @@ impl App {
             empty(ui, "Nothing to reorganize", "Choose a project first.");
             return;
         };
-        title(
-            ui,
-            "Reorganize",
-            "Sorts an older project into the standard folders. File names never change",
-        );
+        if r.copying.is_some() {
+            title(
+                ui,
+                "Sort the copy",
+                "The backup goes in the standard folders. The original isn't changed",
+            );
+        } else {
+            title(
+                ui,
+                "Reorganize",
+                "Sorts an older project into the standard folders. File names never change",
+            );
+        }
         let open = !r.started && !busy;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -1225,34 +1374,49 @@ impl App {
                         }
                     });
                 });
-                card(ui, |ui| {
-                    ui.label(strong("One drive at a time"));
-                    ui.label(
+                if let Some(source) = r.copying.clone() {
+                    ui.horizontal(|ui| {
+                        let ok = !r.looking && r.moves.is_ok();
+                        if primary(ui, "Use this for the backup", ok).clicked() {
+                            todo.push(Todo::Work(Do::UseSort));
+                        }
+                        if ui.button("Copy it as it is").clicked() {
+                            todo.push(Todo::Work(Do::KeepLayout(source)));
+                        }
+                    });
+                    ui.add_space(10.0);
+                } else {
+                    card(ui, |ui| {
+                        ui.label(strong("One drive at a time"));
+                        ui.label(
                         RichText::new(
                             "The first drive is moved and read again in full before the second one \
                              can start, so an untouched copy always exists.",
                         )
                         .color(DIM),
                     );
-                    ui.add_space(4.0);
-                    let fits = !r.looking && r.moves.as_ref().is_ok_and(|m| !m.is_empty());
-                    if r.drives.is_empty() && r.looking {
-                        ui.spinner();
-                    }
-                    for (id, name, s) in &r.drives {
-                        ui.horizontal(|ui| {
-                            ui.add_sized([130.0, 24.0], egui::Label::new(strong(name)).truncate());
-                            let here = plugged.contains(id);
-                            match s {
-                                Stand::Done => {
-                                    ui.label(RichText::new("Reorganized").color(GOOD));
-                                    if ui
-                                        .add_enabled(here && !busy, egui::Button::new("Undo"))
-                                        .clicked()
-                                    {
-                                        todo.push(Todo::Work(Do::Undo(*id)));
-                                    }
-                                    if ui
+                        ui.add_space(4.0);
+                        let fits = !r.looking && r.moves.as_ref().is_ok_and(|m| !m.is_empty());
+                        if r.drives.is_empty() && r.looking {
+                            ui.spinner();
+                        }
+                        for (id, name, s) in &r.drives {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [130.0, 24.0],
+                                    egui::Label::new(strong(name)).truncate(),
+                                );
+                                let here = plugged.contains(id);
+                                match s {
+                                    Stand::Done => {
+                                        ui.label(RichText::new("Reorganized").color(GOOD));
+                                        if ui
+                                            .add_enabled(here && !busy, egui::Button::new("Undo"))
+                                            .clicked()
+                                        {
+                                            todo.push(Todo::Work(Do::Undo(*id)));
+                                        }
+                                        if ui
                                         .add_enabled(
                                             here && !busy,
                                             egui::Button::new("Relink in Resolve…"),
@@ -1265,30 +1429,54 @@ impl App {
                                     {
                                         todo.push(Todo::Work(Do::Relink(*id)));
                                     }
-                                }
-                                Stand::Ready => {
-                                    if ui
-                                        .add_enabled(
-                                            here && !busy && fits,
-                                            egui::Button::new("Reorganize this drive"),
-                                        )
-                                        .clicked()
-                                    {
-                                        todo.push(Todo::Work(Do::Apply(*id)));
+                                    }
+                                    Stand::Ready => {
+                                        if ui
+                                            .add_enabled(
+                                                here && !busy && fits,
+                                                egui::Button::new("Reorganize this drive"),
+                                            )
+                                            .clicked()
+                                        {
+                                            todo.push(Todo::Work(Do::Apply(*id)));
+                                        }
+                                    }
+                                    Stand::Blocked(w) => {
+                                        ui.add(
+                                            egui::Label::new(RichText::new(w).color(WARN)).wrap(),
+                                        );
                                     }
                                 }
-                                Stand::Blocked(w) => {
-                                    ui.add(egui::Label::new(RichText::new(w).color(WARN)).wrap());
+                                if !here && !matches!(s, Stand::Blocked(_)) {
+                                    ui.label(RichText::new("Not plugged in").color(DIM));
                                 }
-                            }
-                            if !here && !matches!(s, Stand::Blocked(_)) {
-                                ui.label(RichText::new("Not plugged in").color(DIM));
-                            }
-                        });
-                    }
-                });
+                            });
+                        }
+                    });
+                }
                 if let Err(e) = &r.moves {
                     wrap(ui, e, WARN);
+                    ui.add_space(8.0);
+                }
+                let left = r.plan.units.iter().filter(|u| u.to.is_none()).count();
+                if left > 1 && open {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Put all {left} undecided in"));
+                        egui::ComboBox::from_id_salt("rest")
+                            .width(160.0)
+                            .selected_text("Choose…")
+                            .show_ui(ui, |ui| {
+                                for f in reorg::FOLDERS {
+                                    if ui.selectable_label(false, *f).clicked() {
+                                        for u in r.plan.units.iter_mut().filter(|u| u.to.is_none())
+                                        {
+                                            u.to = Some(f.to_string());
+                                        }
+                                        todo.push(Todo::Work(Do::Changed));
+                                    }
+                                }
+                            });
+                    });
                     ui.add_space(8.0);
                 }
                 let new = r.plan.new_name.clone();

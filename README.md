@@ -35,6 +35,8 @@ The warnings appear because the app isn't signed with a paid Apple or Microsoft 
 
 Nothing on a backup drive is written over. If a file there is different, the earlier one moves to `_older_versions`. If a drive fills up or is unplugged, the other one carries on, and the next backup picks up where it stopped.
 
+**Sort the copy** puts a backup in the standard folders while it's copied. The original stays exactly as it is, so this works even when you only have one copy.
+
 **Add Resolve projects** lists the projects in the library that's open in DaVinci Resolve Studio 21.1 or later, so you can choose which to back up. Each one is saved as a `.drp` file, with its stills and LUTs but without footage. It goes in `resolve_projects` on the backup drive, or in `05_resolve` inside the project's own folder if you choose one. In Resolve, set **Preferences > System > General > External scripting using** to **Local**.
 
 ### Deleting
@@ -51,6 +53,8 @@ DITTO can't stop files being deleted in Finder or File Explorer. It reports them
 
 ### Reorganizing an older project
 
+This changes the folders on a backup drive itself, and needs two checked copies first. If you have only one copy, use **Sort the copy** in a new backup instead.
+
 Press **Reorganize** next to a project. DITTO suggests a standard folder for each part, you change what you like, and one drive is moved at a time. The second drive can't start until the first has been read again in full. File names never change, and **Undo** puts everything back.
 
 ### Asking Claude
@@ -65,7 +69,7 @@ In **Settings**, press **Add DITTO to Claude** to let the Claude desktop app sea
 | Not checked | Indexed, but not fingerprinted |
 | Not backed up | Not on any backup drive |
 | 1 copy | On one backup drive |
-| 2 copies | Identical on two backup drives |
+| 2 copies | The same files on two backup drives, even if the folders are arranged differently |
 | Contents differ | The same folder name is on several drives, but the files inside aren't the same |
 
 ### Good to know

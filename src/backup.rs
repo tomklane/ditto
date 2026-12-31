@@ -8,6 +8,7 @@
 use crate::catalog::{same_time, Catalog, Drive, Hash, Role};
 use crate::disk::{self, Buf, OWN_DIR, PART};
 use crate::fingerprint;
+use crate::reorg::Sorted;
 use crate::safety::{self, ReadFile};
 use crate::scan::{self, Progress};
 use crate::util::{now, plural, size};
@@ -150,9 +151,15 @@ fn windows_names(v: &Volume) -> bool {
 }
 
 /// Lists everything in the chosen files and folders. Shortcuts are reported, never followed.
-pub fn plan(sources: &[PathBuf], strict_names: bool, cancel: &AtomicBool) -> Result<Plan> {
+pub fn plan(
+    sources: &[PathBuf],
+    sorted: &HashMap<PathBuf, Sorted>,
+    strict_names: bool,
+    cancel: &AtomicBool,
+) -> Result<Plan> {
     let mut p = Plan::default();
     for s in sources {
+        let (files, folders) = (p.files.len(), p.folders.len());
         match s.file_name() {
             Some(n) => add(&mut p, s, &n.to_string_lossy(), strict_names, cancel, true)?,
             None => {
@@ -172,6 +179,29 @@ pub fn plan(sources: &[PathBuf], strict_names: bool, cancel: &AtomicBool) -> Res
                     }
                     add(&mut p, &t, &n, strict_names, cancel, true)?;
                 }
+            }
+        }
+        if let Some(x) = sorted.get(s) {
+            // Only folders that are really empty; the others come with their files.
+            let mut full: HashSet<String> = HashSet::new();
+            for f in p.files[files..]
+                .iter()
+                .map(|f| &f.rel)
+                .chain(&p.folders[folders..])
+            {
+                if let Some((up, _)) = f.rsplit_once('/') {
+                    full.insert(up.to_string());
+                }
+            }
+            let empty: Vec<String> = p
+                .folders
+                .drain(folders..)
+                .filter(|f| !full.contains(f))
+                .map(|f| x.place(&f))
+                .collect();
+            p.folders.extend(empty);
+            for f in &mut p.files[files..] {
+                f.rel = x.place(&f.rel);
             }
         }
     }
@@ -517,6 +547,8 @@ pub struct Backup<'a> {
     pub catalog: &'a Path,
     pub name: String,
     pub sources: Vec<PathBuf>,
+    /// Sources to copy in a new layout. The originals stay as they are.
+    pub sorted: HashMap<PathBuf, Sorted>,
     pub targets: Vec<Target>,
     /// Indexed drives that are plugged in, to recognise where the originals are.
     pub mounted: Vec<(i64, Volume)>,
@@ -589,7 +621,7 @@ pub fn run(b: Backup) -> Result<Report> {
     }
     *b.progress.now.lock().unwrap() = "Listing the originals".into();
     let strict = b.targets.iter().any(|t| windows_names(&t.vol));
-    let mut plan = plan(&b.sources, strict, &b.cancel)?;
+    let mut plan = plan(&b.sources, &b.sorted, strict, &b.cancel)?;
     let mut report = Report {
         name: b.name.clone(),
         files: (plan.files.len() + plan.held.len()) as u64,

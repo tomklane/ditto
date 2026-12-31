@@ -42,6 +42,7 @@ fn go(t: &T, src: &Path, to: &[&str], fault: Option<Arc<Fault>>) -> anyhow::Resu
         name: "harbor".into(),
         sources: vec![src.to_path_buf()],
         targets: to.iter().map(|n| t.target(n)).collect(),
+        sorted: Default::default(),
         mounted: t.mounted(),
         lanes: to.iter().map(|_| Default::default()).collect(),
         progress: &p,

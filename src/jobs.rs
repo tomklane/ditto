@@ -5,7 +5,7 @@ use crate::catalog::{Catalog, Changes, Hash, Todo};
 use crate::delete::{Erased, Verdict};
 use crate::disk::{read_label, Awake, Buf};
 use crate::fingerprint;
-use crate::reorg::Moved;
+use crate::reorg::{Moved, Plan};
 use crate::resolve::{Exported, Library, Relinked};
 use crate::scan::{self, join, Progress};
 use crate::util::now;
@@ -24,6 +24,8 @@ pub enum Kind {
     Backup,
     Review,
     Hold,
+    /// Listing a folder before its copy is sorted.
+    Look,
     PutBack,
     Erase,
     Reorganize,
@@ -48,7 +50,7 @@ impl Kind {
             Kind::Fingerprint => "Fingerprinting",
             Kind::Check => "Checking",
             Kind::Backup => "Backing up",
-            Kind::Review => "Looking at",
+            Kind::Review | Kind::Look => "Looking at",
             Kind::Hold => "Moving to Ready to delete:",
             Kind::PutBack => "Putting back",
             Kind::Erase => "Erasing",
@@ -85,6 +87,8 @@ pub enum Outcome {
     BackedUp(Report),
     Reviewed(Vec<Verdict>),
     Held(Vec<Verdict>),
+    /// A suggested layout: (source, its own small index, drive in it, plan).
+    Looked(PathBuf, PathBuf, i64, Plan),
     PutBack(PathBuf),
     Erased(Erased),
     Moved(Moved),

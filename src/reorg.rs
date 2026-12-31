@@ -385,6 +385,26 @@ pub fn propose(cat: &Catalog, drive: i64, project: &str) -> Result<Plan> {
     for e in cat.children(drive, Some(top.id))? {
         suggest(cat, &e, "", &mut units)?;
     }
+    // A folder that mixes kinds, such as an episode, is opened up so each part finds its place.
+    for _ in 0..3 {
+        let mut out = Vec::new();
+        for u in std::mem::take(&mut units) {
+            let mut inner = Vec::new();
+            if u.is_dir && u.to.is_none() {
+                if let Some(e) = cat.entry_at(drive, &join(project, &u.from))? {
+                    for c in cat.children(drive, Some(e.id))? {
+                        suggest(cat, &c, &u.from, &mut inner)?;
+                    }
+                }
+            }
+            if inner.len() <= 100 && inner.iter().any(|x| x.to.is_some()) {
+                out.extend(inner);
+            } else {
+                out.push(u);
+            }
+        }
+        units = out;
+    }
     let name = clean_name(&top.name);
     Ok(Plan {
         project: project.into(),
@@ -458,6 +478,15 @@ pub fn split(cat: &Catalog, drive: i64, plan: &mut Plan, i: usize) -> Result<()>
     Ok(())
 }
 
+/// The folders above a part that say more than what kind of file it is, such as an episode number,
+/// and its own name. "Exports/102/a.mov" → ("102", "a.mov").
+fn kept(from: &str) -> (String, &str) {
+    let mut parts: Vec<&str> = from.split('/').collect();
+    let name = parts.pop().unwrap_or(from);
+    parts.retain(|p| by_name(p).is_none() && !FOLDERS.contains(p));
+    (parts.join("/"), name)
+}
+
 /// The moves a plan comes down to: (old, new), as paths from the top of the drive.
 ///
 /// A folder whose name already says what it holds becomes the standard folder itself, so
@@ -470,6 +499,9 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
         bail!("{why}");
     }
     let tree = cat.tree(drive, &plan.project)?;
+    if tree.is_empty() {
+        bail!("DITTO lost track of this project. Start sorting it again");
+    }
     let kids = |from: &str| -> Vec<String> {
         let p = format!("{}/", join(&plan.project, from));
         tree.iter()
@@ -499,7 +531,9 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
             .find(|u| u.is_dir && u.from == *to)
             .or_else(|| {
                 let mut c = v.iter().filter(|u| {
-                    u.is_dir && by_name(u.from.rsplit('/').next().unwrap()) == Some(to)
+                    u.is_dir
+                        && kept(&u.from).0.is_empty()
+                        && by_name(u.from.rsplit('/').next().unwrap()) == Some(to)
                 });
                 let one = c.next();
                 // Two folders with the same meaning are kept apart inside it.
@@ -508,21 +542,44 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
             .filter(|u| {
                 let k = kids(&u.from);
                 let clear = |n: &str| !k.contains(&path_key(n).to_lowercase());
-                v.iter()
-                    .filter(|o| o.from != u.from)
-                    .all(|o| clear(o.from.rsplit('/').next().unwrap()))
-                    && FOLDERS
-                        .iter()
-                        .filter_map(|f| f.strip_prefix(to)?.strip_prefix('/'))
-                        .all(|sub| !goes.contains_key(join(to, sub).as_str()) || clear(sub))
+                v.iter().filter(|o| o.from != u.from).all(|o| {
+                    let (above, name) = kept(&o.from);
+                    clear(
+                        above
+                            .split('/')
+                            .next()
+                            .filter(|a| !a.is_empty())
+                            .unwrap_or(name),
+                    )
+                }) && FOLDERS
+                    .iter()
+                    .filter_map(|f| f.strip_prefix(to)?.strip_prefix('/'))
+                    .all(|sub| !goes.contains_key(join(to, sub).as_str()) || clear(sub))
             });
         for u in v {
             let old = join(&plan.project, &u.from);
             if become_it.is_some_and(|b| b.from == u.from) {
                 out.push((old, target.clone()));
-            } else {
-                inside.push((old, join(&target, u.from.rsplit('/').next().unwrap())));
+                continue;
             }
+            // "102/Audio" and "102/x.edl" stay apart from episode 103: they go in "102" inside
+            // the standard folder.
+            let (above, name) = kept(&u.from);
+            let means = |o: &Unit| o.is_dir && by_name(kept(&o.from).1) == Some(to);
+            let alone = v.iter().filter(|o| kept(&o.from).0 == above).count() == 1;
+            let dir = if above.is_empty() {
+                target.clone()
+            } else {
+                join(&target, &above)
+            };
+            inside.push((
+                old,
+                if !above.is_empty() && alone && means(u) {
+                    dir
+                } else {
+                    join(&dir, name)
+                },
+            ));
         }
     }
     // Standard folders first, then what goes in them.
@@ -553,6 +610,78 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
     Ok(out)
 }
 
+/// A loose frame sequence is one item in the index and many files on the disk.
+type Frames = HashMap<String, Vec<String>>;
+
+/// The frames of every moved item that is a sequence. `new` looks where the items are now.
+fn frames_of(cat: &Catalog, drive: i64, list: &[(String, String)], new: bool) -> Result<Frames> {
+    let mut out = Frames::new();
+    for (a, b) in list {
+        let at = if new { b } else { a };
+        // Only something named like a sequence can be one, which saves looking up the rest.
+        if !at.ends_with(']') && !at.contains("].") {
+            continue;
+        }
+        if let Some(e) = cat.entry_at(drive, at)?.filter(|e| e.kind == SEQUENCE) {
+            if let Some(q) = &e.seq {
+                let v = (q.first..=q.last)
+                    .filter_map(|n| q.frame_name(&e.name, n))
+                    .collect();
+                out.insert(a.clone(), v);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn beside(path: &str, name: &str) -> String {
+    join(path.rsplit_once('/').map(|x| x.0).unwrap_or(""), name)
+}
+
+/// Is an item there? For a sequence, any of its frames.
+fn there(vol: &Volume, path: &str, frames: Option<&Vec<String>>) -> bool {
+    let is = |p: &str| fs::symlink_metadata(vol.mount.join(p)).is_ok();
+    match frames {
+        None => is(path),
+        Some(v) => v.iter().any(|n| is(&beside(path, n))),
+    }
+}
+
+/// Moves one item, or every frame of a sequence. If a frame fails, the ones before it go back.
+fn shift(vol: &Volume, from: &str, to: &str, frames: Option<&Vec<String>>) -> Result<()> {
+    let up = |p: &str| {
+        p.rsplit_once('/')
+            .map(|x| x.0.to_string())
+            .unwrap_or_default()
+    };
+    fs::create_dir_all(vol.mount.join(up(to)))?;
+    let Some(v) = frames else {
+        return disk::move_new(&vol.mount.join(from), &vol.mount.join(to));
+    };
+    let mut done: Vec<&String> = Vec::new();
+    for n in v {
+        let (a, b) = (
+            vol.mount.join(beside(from, n)),
+            vol.mount.join(beside(to, n)),
+        );
+        // Frames can be missing from a sequence, or already moved by a run that was cut off.
+        if fs::symlink_metadata(&a).is_err() {
+            continue;
+        }
+        if let Err(e) = disk::move_new(&a, &b) {
+            for n in done.iter().rev() {
+                disk::move_new(
+                    &vol.mount.join(beside(to, n)),
+                    &vol.mount.join(beside(from, n)),
+                )?;
+            }
+            return Err(e);
+        }
+        done.push(n);
+    }
+    Ok(())
+}
+
 /// Where a path ends up.
 pub fn follow(moves: &[(String, String)], p: &str) -> Option<String> {
     moves
@@ -560,6 +689,106 @@ pub fn follow(moves: &[(String, String)], p: &str) -> Option<String> {
         .filter(|(a, _)| crate::safety::within(p, a))
         .max_by_key(|(a, _)| a.len())
         .map(|(a, b)| format!("{b}{}", &p[a.len()..]))
+}
+
+/// The new layout for a copy. The original isn't moved.
+#[derive(Clone, Debug, Default)]
+pub struct Sorted {
+    pub new_name: String,
+    /// Old path → new path, for whole folders and single files.
+    map: HashMap<String, String>,
+}
+
+impl Sorted {
+    /// Where a file or folder goes in the copy.
+    pub fn place(&self, path: &str) -> String {
+        let get = |p: &str| self.map.get(&path_key(p));
+        // Finder's notes stay with the file they're about.
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if let Some(to) = name.strip_prefix("._").and_then(|n| get(&join(folder, n))) {
+            return beside(to, name);
+        }
+        let mut at = path;
+        loop {
+            if let Some(to) = get(at) {
+                return format!("{to}{}", &path[at.len()..]);
+            }
+            match at.rsplit_once('/') {
+                Some((up, _)) => at = up,
+                None => return path.to_string(),
+            }
+        }
+    }
+}
+
+/// Turns a finished plan into a layout for a copy.
+pub fn sorted(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Sorted> {
+    let list = moves(cat, drive, plan)?;
+    let frames = frames_of(cat, drive, &list, false)?;
+    let mut map = HashMap::new();
+    map.insert(path_key(&plan.project), plan.new_name.clone());
+    for (a, b) in &list {
+        match frames.get(a) {
+            None => {
+                map.insert(path_key(a), b.clone());
+            }
+            Some(v) => {
+                for n in v {
+                    map.insert(path_key(&beside(a, n)), beside(b, n));
+                }
+            }
+        }
+    }
+    Ok(Sorted {
+        new_name: plan.new_name.clone(),
+        map,
+    })
+}
+
+/// Lists a project folder, wherever it is, in a small index of its own so it can be sorted before
+/// it's copied. Only reads. Returns the drive number in that index and the suggestion.
+pub fn look(source: &Path, db: &Path, cancel: &AtomicBool) -> Result<(i64, Plan)> {
+    let name = source
+        .file_name()
+        .context("Choose a project folder, not a whole drive")?
+        .to_string_lossy()
+        .into_owned();
+    if !source.is_dir() {
+        bail!("Only a folder can be sorted");
+    }
+    let s = scan::scan(source, &Progress::default(), cancel)?;
+    if let Some((p, why)) = s.problems.first() {
+        bail!("{p} can't be read: {why}");
+    }
+    // The project itself goes on top.
+    let mut nodes = vec![scan::Node {
+        parent: None,
+        name: name.clone(),
+        kind: DIR,
+        size: s.total_size,
+        mtime: s.nodes.iter().map(|n| n.mtime).max().unwrap_or(0),
+        files: s.total_files,
+        seq: None,
+        incomplete: false,
+        sig: None,
+    }];
+    nodes.extend(s.nodes.into_iter().map(|mut n| {
+        n.parent = Some(n.parent.map_or(0, |p| p + 1));
+        n
+    }));
+    let whole = scan::Scan {
+        nodes,
+        problems: vec![],
+        total_size: s.total_size,
+        total_files: s.total_files,
+        ..Default::default()
+    };
+    let mut cat = Catalog::open(db)?;
+    let drive = cat.ensure_drive("source")?;
+    let vol = crate::volumes::folder(source.parent().unwrap_or(source));
+    cat.save_scan(drive, &vol, &whole)?;
+    let plan = propose(&cat, drive, &name)?;
+    Ok((drive, plan))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -667,7 +896,8 @@ pub fn apply(
         .join(format!("{id}.txt"));
     disk::write_small(&file, journal.as_bytes())?;
 
-    let r = move_all(&mut cat, id, drive, vol, &list, progress);
+    let frames = frames_of(&cat, drive, &list, false)?;
+    let r = move_all(&mut cat, id, drive, vol, &list, &frames, progress);
     if r.is_ok() {
         tidy(vol, &plan.project, &list);
     }
@@ -730,6 +960,7 @@ fn move_all(
     drive: i64,
     vol: &Volume,
     list: &[(String, String)],
+    frames: &Frames,
     progress: &Progress,
 ) -> Result<()> {
     let mut done: Vec<&(String, String)> = Vec::new();
@@ -739,15 +970,12 @@ fn move_all(
             "INSERT INTO moves(reorg,drive,at,old,new) VALUES(?1,?2,?3,?4,?5)",
             params![id, drive, now(), m.0, m.1],
         )?;
-        let (a, b) = (vol.mount.join(&m.0), vol.mount.join(&m.1));
-        let r = fs::create_dir_all(b.parent().context("No folder")?)
-            .map_err(anyhow::Error::from)
-            .and_then(|_| disk::move_new(&a, &b));
+        let r = shift(vol, &m.0, &m.1, frames.get(&m.0));
         if let Err(e) = r {
             // Everything goes back, newest first.
             let mut stuck = Vec::new();
             for (a, b) in done.iter().rev() {
-                if let Err(e) = disk::move_new(&vol.mount.join(b), &vol.mount.join(a)) {
+                if let Err(e) = shift(vol, b, a, frames.get(a)) {
                     stuck.push(format!("{b}: {e:#}"));
                 }
             }
@@ -988,11 +1216,14 @@ pub fn undo(
     if list.is_empty() {
         bail!("That was already undone on {}", d.name);
     }
+    let frames = frames_of(&cat, drive, &list, true)?;
     // Both ends are looked at first, so a half-finished run can be undone too.
     for (old, new) in &list {
-        let (o, n) = (vol.mount.join(old), vol.mount.join(new));
-        if fs::symlink_metadata(&n).is_ok()
-            && fs::symlink_metadata(&o).is_ok()
+        let f = frames.get(old);
+        // Frames can be on both sides when a run was cut off; one file can't be.
+        if f.is_none()
+            && there(vol, new, None)
+            && there(vol, old, None)
             && !inside_another(&list, old)
         {
             bail!("Nothing was moved. There is something new at {old}");
@@ -1012,11 +1243,9 @@ pub fn undo(
     let mut res = Ok(());
     for (old, new) in list.iter().rev() {
         *progress.now.lock().unwrap() = format!("Moving {new}");
-        let (o, n) = (vol.mount.join(old), vol.mount.join(new));
-        if fs::symlink_metadata(&n).is_ok() {
-            res = fs::create_dir_all(o.parent().context("No folder")?)
-                .map_err(anyhow::Error::from)
-                .and_then(|_| disk::move_new(&n, &o));
+        let f = frames.get(old);
+        if there(vol, new, f) {
+            res = shift(vol, new, old, f);
             if res.is_err() {
                 break;
             }

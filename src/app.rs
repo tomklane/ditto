@@ -219,7 +219,10 @@ impl App {
             release: None,
             update_note: String::new(),
             updating: None,
-            work: Default::default(),
+            work: {
+                let _ = std::fs::remove_dir_all(work::sorting_dir());
+                Default::default()
+            },
             quitting: false,
         };
         app.reload();

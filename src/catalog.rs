@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::Xxh3;
 
 pub type Hash = [u8; 16];
-const SCHEMA: i32 = 2;
+const SCHEMA: i32 = 3;
 /// Files smaller than this aren't listed as duplicates.
 pub const MIN_DUPLICATE: u64 = 1_000_000;
 
@@ -138,6 +138,8 @@ pub struct Entry {
     pub hash: Option<Hash>,
     /// When it was last read in full on a labelled disk. 0 = never.
     pub checked: i64,
+    /// For folders: the same for the same files, however they're arranged.
+    pub content: Option<Hash>,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +222,12 @@ pub struct Todo {
     pub hash: Option<Hash>,
 }
 
+/// `content` is the same for two folders with the same files, however they're arranged.
+const UPGRADE_3: &str = "
+    ALTER TABLE entries ADD COLUMN content BLOB;
+    CREATE INDEX entries_content ON entries(content) WHERE content IS NOT NULL;
+    PRAGMA user_version = 3;";
+
 const UPGRADE_2: &str = "
     ALTER TABLE drives ADD COLUMN label_id TEXT NOT NULL DEFAULT '';
     ALTER TABLE drives ADD COLUMN disk TEXT NOT NULL DEFAULT '';
@@ -258,7 +266,7 @@ fn blob16(v: Option<Vec<u8>>) -> Option<Hash> {
 }
 
 const ENTRY: &str =
-    "e.id,e.drive,e.parent,e.name,e.kind,e.size,e.mtime,e.files,e.seq,e.incomplete,e.sig,e.hash,e.checked";
+    "e.id,e.drive,e.parent,e.name,e.kind,e.size,e.mtime,e.files,e.seq,e.incomplete,e.sig,e.hash,e.checked,e.content";
 
 fn entry(r: &Row) -> rusqlite::Result<Entry> {
     Ok(Entry {
@@ -275,6 +283,7 @@ fn entry(r: &Row) -> rusqlite::Result<Entry> {
         sig: blob16(r.get(10)?),
         hash: blob16(r.get(11)?),
         checked: r.get(12)?,
+        content: blob16(r.get(13)?),
     })
 }
 
@@ -335,21 +344,25 @@ impl Catalog {
             db,
             path: path.to_path_buf(),
         };
-        if v < 2 {
-            if v == 1 {
+        let mut cat = cat;
+        if v < SCHEMA {
+            if v > 0 {
                 cat.backup()?;
             }
             // Another window may be doing the same upgrade; the lock makes one of them wait.
             cat.db.execute_batch("BEGIN IMMEDIATE")?;
             let v: i32 = cat.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            let r = if v < 2 {
-                cat.db.execute_batch(UPGRADE_2)
-            } else {
-                Ok(())
-            };
+            let steps = [(2, UPGRADE_2), (3, UPGRADE_3)];
+            let r = steps
+                .iter()
+                .filter(|(n, _)| v < *n)
+                .try_for_each(|(_, sql)| cat.db.execute_batch(sql));
             cat.db
                 .execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
             r?;
+            for d in cat.drives()? {
+                cat.refresh_folder_hashes(d.id)?;
+            }
         }
         Ok(cat)
     }
@@ -827,8 +840,8 @@ impl Catalog {
     /// Gives a folder a fingerprint once everything inside it has one.
     pub fn refresh_folder_hashes(&mut self, drive: i64) -> Result<()> {
         type Child = (String, u8, u64, Hash);
-        let mut kids: HashMap<i64, Option<Vec<Child>>> = HashMap::new();
-        let mut set: Vec<(i64, Option<Hash>)> = Vec::new();
+        let mut kids: HashMap<i64, Option<(Vec<Child>, u128)>> = HashMap::new();
+        let mut set: Vec<(i64, Option<Hash>, Option<Hash>)> = Vec::new();
         {
             let mut st = self.db.prepare(&format!(
                 "SELECT {ENTRY} FROM entries e WHERE e.drive=?1 ORDER BY e.id DESC"
@@ -836,9 +849,14 @@ impl Catalog {
             // Children always have higher ids than their folder, so this goes from the bottom up.
             for e in st.query_map([drive], entry)? {
                 let e = e?;
-                let hash = if e.kind == DIR {
-                    let h = match (e.incomplete, kids.remove(&e.id).unwrap_or(Some(vec![]))) {
-                        (false, Some(mut v)) => {
+                // (fingerprint, sum over the files inside)
+                let mine: Option<(Hash, u128)> = if e.kind == DIR {
+                    let h = match (
+                        e.incomplete,
+                        kids.remove(&e.id)
+                            .unwrap_or_else(|| Some(Default::default())),
+                    ) {
+                        (false, Some((mut v, sum))) => {
                             v.sort();
                             let mut h = Xxh3::new();
                             for (name, kind, size, hash) in &v {
@@ -848,23 +866,37 @@ impl Catalog {
                                 h.update(&size.to_le_bytes());
                                 h.update(hash);
                             }
-                            Some(h.digest128().to_be_bytes())
+                            Some((h.digest128().to_be_bytes(), sum))
                         }
                         _ => None,
                     };
-                    if h != e.hash {
-                        set.push((e.id, h));
+                    let (hash, content) = (h.map(|h| h.0), h.map(|h| h.1.to_be_bytes()));
+                    if hash != e.hash || content != e.content {
+                        set.push((e.id, hash, content));
                     }
                     h
-                } else if e.kind == FILE || e.kind == SEQUENCE {
-                    e.hash
                 } else {
-                    Some([0; 16])
+                    let h = if e.kind == FILE || e.kind == SEQUENCE {
+                        e.hash
+                    } else {
+                        Some([0; 16])
+                    };
+                    h.map(|h| {
+                        let mut x = Xxh3::new();
+                        x.update(&[e.kind]);
+                        x.update(&e.size.to_le_bytes());
+                        x.update(&h);
+                        (h, x.digest128())
+                    })
                 };
                 if let Some(p) = e.parent {
-                    let slot = kids.entry(p).or_insert_with(|| Some(Vec::new()));
-                    match (hash, slot.as_mut()) {
-                        (Some(h), Some(v)) => v.push((e.name, e.kind, e.size, h)),
+                    let slot = kids.entry(p).or_insert_with(|| Some(Default::default()));
+                    match (mine, slot.as_mut()) {
+                        (Some((h, sum)), Some(v)) => {
+                            v.0.push((e.name, e.kind, e.size, h));
+                            // Adding doesn't depend on the order, so neither does the result.
+                            v.1 = v.1.wrapping_add(sum);
+                        }
                         _ => *slot = None,
                     }
                 }
@@ -872,9 +904,13 @@ impl Catalog {
         }
         let tx = self.db.transaction()?;
         {
-            let mut st = tx.prepare("UPDATE entries SET hash=?2 WHERE id=?1")?;
-            for (id, h) in &set {
-                st.execute(params![id, h.as_ref().map(|h| &h[..])])?;
+            let mut st = tx.prepare("UPDATE entries SET hash=?2, content=?3 WHERE id=?1")?;
+            for (id, h, c) in &set {
+                st.execute(params![
+                    id,
+                    h.as_ref().map(|h| &h[..]),
+                    c.as_ref().map(|h| &h[..])
+                ])?;
             }
         }
         tx.commit()?;
@@ -975,7 +1011,7 @@ impl Catalog {
         ))?;
         let hits: Vec<(Entry, String)> = st
             .query_map(rusqlite::params_from_iter(&words), |r| {
-                Ok((entry(r)?, r.get(13)?))
+                Ok((entry(r)?, r.get(14)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         let mut found = Vec::with_capacity(hits.len());
@@ -1098,8 +1134,8 @@ impl Catalog {
                 }
             }
         }
-        let mut out: Vec<Project> = map
-            .into_values()
+        let mut out: Vec<Project> = merge_same(map)
+            .into_iter()
             .map(|places| {
                 let (copies, differs) = status(&places);
                 Project {
@@ -1274,22 +1310,57 @@ fn status(places: &[Place]) -> (Copies, bool) {
     if scanned.is_empty() {
         return (Copies::NotScanned, false);
     }
-    let mut by_hash: HashMap<Hash, HashSet<i64>> = HashMap::new();
+    let mut by_content: HashMap<Hash, HashSet<i64>> = HashMap::new();
     for p in places {
-        if let Some((e, h)) = p.entry.as_ref().and_then(|e| Some((e, e.hash?))) {
-            let on = by_hash.entry(h).or_default();
+        if let Some((e, h)) = p.entry.as_ref().and_then(|e| Some((e, e.content?))) {
+            let on = by_content.entry(h).or_default();
             // Only backup drives count as copies.
             if p.role == Role::Backup {
                 on.insert(e.drive);
             }
         }
     }
-    let sigs: HashSet<_> = scanned.iter().map(|e| e.sig).collect();
-    let differs = scanned.len() > 1 && (sigs.len() > 1 || by_hash.len() > 1);
-    match by_hash.values().map(HashSet::len).max() {
+    // Once every file has been read, only the files matter and not how they're arranged.
+    let differs = if scanned.iter().all(|e| e.content.is_some()) {
+        by_content.len() > 1
+    } else {
+        let sigs: HashSet<_> = scanned.iter().map(|e| e.sig).collect();
+        sigs.len() > 1 || by_content.len() > 1
+    };
+    match by_content.values().map(HashSet::len).max() {
         Some(n) => (Copies::Checked(n), differs),
         None => (Copies::NotChecked, differs),
     }
+}
+
+/// Puts projects with exactly the same files together, even when one was sorted into other
+/// folders under another name.
+fn merge_same(map: HashMap<String, Vec<Place>>) -> Vec<Vec<Place>> {
+    let mut groups: Vec<Vec<Place>> = map.into_values().collect();
+    groups.sort_by_cached_key(|g| natural(&g[0].name));
+    let mut at: HashMap<Hash, usize> = HashMap::new();
+    let mut out: Vec<Vec<Place>> = Vec::new();
+    for g in groups {
+        let contents: Vec<Hash> = g
+            .iter()
+            .filter_map(|p| p.entry.as_ref())
+            .filter(|e| e.size > 0)
+            .filter_map(|e| e.content)
+            .collect();
+        match contents.iter().find_map(|c| at.get(c)).copied() {
+            Some(i) => out[i].extend(g),
+            None => out.push(g),
+        }
+        let i = contents
+            .iter()
+            .find_map(|c| at.get(c))
+            .copied()
+            .unwrap_or(out.len() - 1);
+        for c in contents {
+            at.entry(c).or_insert(i);
+        }
+    }
+    out
 }
 
 /// Sort key that puts "Backup2" before "Backup10".
@@ -1330,9 +1401,18 @@ impl Catalog {
             "SELECT COUNT(DISTINCT e.drive) FROM entries e JOIN drives d ON d.id=e.drive
              WHERE e.hash=?1 AND e.size=?2 AND d.role='backup'",
         )?;
+        let mut folders = self.db.prepare_cached(
+            "SELECT COUNT(DISTINCT e.drive) FROM entries e JOIN drives d ON d.id=e.drive
+             WHERE e.content=?1 AND e.size=?2 AND e.kind=0 AND d.role='backup'",
+        )?;
         let mut out = HashMap::new();
         for e in entries {
-            if let (Some(h), true) = (e.hash, e.size > 0) {
+            let (h, st) = if e.kind == DIR {
+                (e.content, &mut folders)
+            } else {
+                (e.hash, &mut st)
+            };
+            if let (Some(h), true) = (h, e.size > 0) {
                 let n: i64 = st.query_row(params![&h[..], e.size as i64], |r| r.get(0))?;
                 out.insert(e.id, n as usize);
             }

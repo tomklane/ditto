@@ -270,7 +270,10 @@ impl Catalog {
         }
         for id in above {
             // The folder isn't what it was, so its fingerprint no longer stands.
-            tx.execute("UPDATE entries SET hash=NULL, sig=NULL WHERE id=?1", [id])?;
+            tx.execute(
+                "UPDATE entries SET hash=NULL, sig=NULL, content=NULL WHERE id=?1",
+                [id],
+            )?;
         }
         tx.execute(
             "DELETE FROM read_files WHERE drive=?1 AND (path=?2 OR substr(path,1,length(?2)+1)=?2||'/')",
