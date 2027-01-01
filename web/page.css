@@ -43,6 +43,11 @@ footer{border-top:1px solid var(--line);padding:8px 18px;color:var(--dim);font-s
 .card{background:var(--panel);border:1px solid transparent;border-radius:8px;padding:14px;text-align:left;cursor:pointer}
 .card:hover{border-color:var(--line)}
 .card h2{margin:0 0 2px;font-size:17px}
+.cards{align-items:start}
+.set{cursor:default}
+.set summary{cursor:pointer;list-style-position:outside;margin-left:16px}
+.set .card{display:block;width:100%;background:var(--raised);margin-top:10px}
+.set .card:hover{border-color:var(--dim)}
 .bar{height:7px;border-radius:4px;background:#111;overflow:hidden;margin:10px 0 6px}
 .bar i{display:block;height:100%;background:var(--accent)}
 svg.bar{width:100%}

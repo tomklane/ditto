@@ -108,6 +108,8 @@ pub(super) enum Do {
     /// Open the window that formats a drive, for slot A or B.
     Format(super::format::Want, Option<usize>, Option<String>),
     Eject(Volume),
+    /// Show only what's on these drives on the Index page: (name of the set, drives).
+    OnlySet(Option<(String, Vec<i64>)>),
     /// Open the window for the online index.
     Online,
     /// Keep this project off it, or show it again.
@@ -468,6 +470,12 @@ impl App {
             }
             Do::CloseReorg => self.close_reorg(),
             Do::Format(w, slot, name) => self.open_format(w, slot, name),
+            Do::OnlySet(s) => {
+                self.index.only = s;
+                self.index.stale();
+                self.query.clear();
+                self.show(View::Index);
+            }
             Do::Online => self.open_online(),
             Do::HideOnline(n) => self.hide_online(&n),
             Do::Eject(v) => {

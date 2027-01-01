@@ -165,6 +165,8 @@ pub struct App {
     updating: Option<(Arc<Mutex<f32>>, Arc<AtomicBool>)>,
     work: work::State,
     index: pages::Index,
+    /// Backup sets that show their drives in the list.
+    open_sets: std::collections::HashSet<String>,
     online: online::Page,
     quitting: bool,
 }
@@ -232,6 +234,7 @@ impl App {
                 Default::default()
             },
             index: Default::default(),
+            open_sets: Default::default(),
             online: online::Page::load(),
             quitting: false,
         };
@@ -1000,8 +1003,20 @@ impl App {
                                 ui.add_space(6.0);
                                 if self.busy(&v.mount) {
                                     ui.label(RichText::new("Indexing").small().color(DIM));
-                                } else if ui.button("Index").clicked() {
-                                    todo.push(Todo::Index(v.clone()));
+                                } else {
+                                    if !v.id.starts_with("folder:") {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            egui::vec2(26.0, 22.0),
+                                            Sense::hover(),
+                                        );
+                                        let id = egui::Id::unique(("eject", &v.mount));
+                                        if eject_button(ui, r.center(), id) {
+                                            todo.push(Todo::Work(Do::Eject(v.clone())));
+                                        }
+                                    }
+                                    if ui.button("Index").clicked() {
+                                        todo.push(Todo::Index(v.clone()));
+                                    }
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     let t = if v.total > 0 {
@@ -1021,21 +1036,64 @@ impl App {
                     ui.label(RichText::new("Your drives").small().color(DIM));
                 }
                 ui.spacing_mut().item_spacing.y = 2.0;
+                let whole = self.view == View::Index && self.index.only.is_none();
                 if !self.drives.is_empty()
                     && ui
-                        .selectable_label(self.view == View::Index, "Everything, on every drive")
+                        .selectable_label(whole, "Everything, on every drive")
                         .clicked()
                 {
-                    todo.push(Todo::Show(View::Index));
+                    todo.push(Todo::Work(Do::OnlySet(None)));
                 }
-                for d in &self.drives {
+                // Backup drives of one set share a row. A working drive is always on its own.
+                let one = |ui: &mut Ui, d: &Drive, deep: bool, todo: &mut Vec<Todo>| {
                     let vol = self.volume_of(d, &mounted);
                     let on = self.view == View::Drives && self.drive == Some(d.id);
-                    let r = drive_row(ui, d, vol.is_some(), on);
-                    if r.clicked() {
-                        todo.push(Todo::Open(d.id, None, None));
+                    let free = vol.map(|v| !v.id.starts_with("folder:") && !v.system);
+                    let (r, out) = drive_row(ui, d, vol.is_some(), on, deep, free == Some(true));
+                    match vol {
+                        Some(v) if out => todo.push(Todo::Work(Do::Eject(v.clone()))),
+                        _ if r.clicked() => todo.push(Todo::Open(d.id, None, None)),
+                        _ => {}
                     }
                     r.context_menu(|ui| self.drive_menu(ui, d, vol, todo));
+                };
+                let (backup, work): (Vec<&Drive>, Vec<&Drive>) =
+                    self.drives.iter().partition(|d| d.role == Role::Backup);
+                for d in work {
+                    one(ui, d, false, todo);
+                }
+                let mut flip = None;
+                let sets = util::sets(backup.into_iter().map(|d| (d.name.clone(), d)).collect());
+                for (set, v) in sets {
+                    let Some(set) = set else {
+                        one(ui, v[0].1, false, todo);
+                        continue;
+                    };
+                    let open = self.open_sets.contains(&set);
+                    let ids: Vec<i64> = v.iter().map(|d| d.1.id).collect();
+                    let on = self.view == View::Index
+                        && self.index.only.as_ref().is_some_and(|o| o.0 == set);
+                    let plugged = v
+                        .iter()
+                        .filter(|d| self.volume_of(d.1, &mounted).is_some())
+                        .count();
+                    let drives: Vec<&Drive> = v.iter().map(|d| d.1).collect();
+                    let (r, arrow) = set_row(ui, &set, &drives, plugged, open, on);
+                    if arrow || r.double_clicked() {
+                        flip = Some(set.clone());
+                    } else if r.clicked() {
+                        todo.push(Todo::Work(Do::OnlySet(Some((set.clone(), ids)))));
+                    }
+                    if open {
+                        for d in drives {
+                            one(ui, d, true, todo);
+                        }
+                    }
+                }
+                if let Some(s) = flip {
+                    if !self.open_sets.remove(&s) {
+                        self.open_sets.insert(s);
+                    }
                 }
             });
     }
@@ -1057,6 +1115,17 @@ impl App {
         {
             todo.push(Todo::Start(Kind::Check, d.id));
             ui.close();
+        }
+        if let Some(v) = vol.filter(|v| !v.id.starts_with("folder:") && !v.system) {
+            if ui.add_enabled(idle, egui::Button::new("Eject")).clicked() {
+                todo.push(Todo::Work(Do::Eject(v.clone())));
+                ui.close();
+            }
+            if ui.add_enabled(idle, egui::Button::new("Format…")).clicked() {
+                let w = format::Want::Mount(v.mount.clone());
+                todo.push(Todo::Work(Do::Format(w, None, Some(d.name.clone()))));
+                ui.close();
+            }
         }
         if ui.button("Report").clicked() {
             todo.push(Todo::Report(d.id));
@@ -2491,8 +2560,111 @@ fn dot(ui: &mut Ui, c: Color32) {
     ui.painter().circle_filled(r.center(), 4.0, c);
 }
 
-fn drive_row(ui: &mut Ui, d: &Drive, plugged: bool, on: bool) -> egui::Response {
+/// Eject: a triangle on a line. True when it's pressed.
+fn eject_button(ui: &mut Ui, at: egui::Pos2, id: egui::Id) -> bool {
+    let r = Rect::from_center_size(at, egui::vec2(26.0, 22.0));
+    let resp = ui
+        .interact(r, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Eject, so it's safe to unplug");
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Eject"));
+    let c = if resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, theme::HOVER);
+        theme::TEXT
+    } else {
+        DIM
+    };
+    let v = |x: f32, y: f32| at + egui::vec2(x, y);
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![v(-5.5, 1.0), v(0.0, -5.5), v(5.5, 1.0)],
+        c,
+        Stroke::NONE,
+    ));
+    ui.painter()
+        .line_segment([v(-5.5, 4.5), v(5.5, 4.5)], Stroke::new(1.8, c));
+    resp.clicked()
+}
+
+/// One row for all drives of a backup set. The second answer: the arrow was pressed.
+fn set_row(
+    ui: &mut Ui,
+    name: &str,
+    drives: &[&Drive],
+    plugged: usize,
+    open: bool,
+    on: bool,
+) -> (egui::Response, bool) {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
+    if on {
+        ui.painter().rect_filled(r, 4.0, SELECTED);
+    } else if resp.hovered() {
+        ui.painter().rect_filled(r, 4.0, theme::RAISED);
+    }
+    let tip = Rect::from_min_size(r.min, egui::vec2(25.0, r.height()));
+    let arrow = ui
+        .interact(tip, resp.id.with("arrow"), Sense::click())
+        .on_hover_text("Show the drives in this set");
+    pages::triangle(
+        ui,
+        Rect::from_center_size(
+            egui::pos2(r.left() + 13.0, r.top() + 15.0),
+            egui::vec2(12.0, 12.0),
+        ),
+        open,
+    );
+    let p = ui.painter().with_clip_rect(r.shrink2(egui::vec2(8.0, 0.0)));
+    p.text(
+        egui::pos2(r.left() + 26.0, r.top() + 15.0),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::new(14.5, theme::strong()),
+        theme::TEXT,
+    );
+    let small = FontId::new(12.5, egui::FontFamily::Proportional);
+    let n = plural(drives.len() as u64, "drive", "drives");
+    p.text(
+        egui::pos2(r.left() + 26.0, r.top() + 33.0),
+        Align2::LEFT_CENTER,
+        match plugged {
+            0 => n,
+            k => format!("{n}, {k} plugged in"),
+        },
+        small.clone(),
+        if plugged > 0 { ACCENT } else { DIM },
+    );
+    let bad: u64 = drives.iter().map(|d| d.problems).sum();
+    if bad > 0 {
+        p.text(
+            egui::pos2(r.right() - 10.0, r.top() + 15.0),
+            Align2::RIGHT_CENTER,
+            plural(bad, "problem", "problems"),
+            small,
+            WARN,
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    let all: Vec<&str> = drives.iter().map(|d| d.name.as_str()).collect();
+    let resp = resp.on_hover_text(format!(
+        "{}\nClick to see what's on them together",
+        all.join("\n")
+    ));
+    (resp, arrow.clicked())
+}
+
+/// The second answer: Eject was pressed.
+fn drive_row(
+    ui: &mut Ui,
+    d: &Drive,
+    plugged: bool,
+    on: bool,
+    deep: bool,
+    eject: bool,
+) -> (egui::Response, bool) {
+    let (mut r, resp) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
+    if deep {
+        r.min.x += 18.0;
+    }
     let p = ui.painter();
     if on {
         p.rect_filled(r, 4.0, SELECTED);
@@ -2561,7 +2733,13 @@ fn drive_row(ui: &mut Ui, d: &Drive, plugged: bool, on: bool) -> egui::Response 
     } else if d.total > 0 && d.free as f32 / (d.total as f32) < 0.05 {
         tip += "\nYellow bar: almost full";
     }
-    resp.on_hover_text(tip)
+    let out = eject
+        && eject_button(
+            ui,
+            egui::pos2(r.right() - 20.0, r.top() + 32.0),
+            resp.id.with("eject"),
+        );
+    (resp.on_hover_text(tip), out)
 }
 
 fn duplicate_row(ui: &mut Ui, d: &Duplicate, open: bool) -> egui::Response {

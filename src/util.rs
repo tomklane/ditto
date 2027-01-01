@@ -115,6 +115,71 @@ pub fn pair_key(drive: &str) -> String {
     base.trim().to_lowercase()
 }
 
+/// Which backup set a drive belongs to: (the same for every drive in it, its name, which copy).
+/// "Backup7 A", "BACKUP_07_2" and "backup007" are all set 7, however they're written.
+pub fn set_of(drive: &str) -> Option<(String, String, String)> {
+    let t = drive.trim();
+    let gap = |c: char| c == ' ' || c == '_' || c == '-';
+    let word = t.find(|c: char| !c.is_alphabetic())?;
+    if word > 1 {
+        let rest = t[word..].trim_start_matches(gap);
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let (n, copy) = rest.split_at(digits);
+        let apart = copy.trim_start_matches(gap);
+        let one_letter = apart.len() == 1 && apart.chars().all(|c| c.is_ascii_alphabetic());
+        let small = copy != apart
+            && apart.len() <= 2
+            && !apart.is_empty()
+            && apart.chars().all(|c| c.is_ascii_digit());
+        if !n.is_empty() && n.len() <= 6 && (apart.is_empty() || one_letter || small) {
+            let base = t[..t.len() - copy.len()].to_string();
+            let key = format!(
+                "{}{}",
+                t[..word].to_lowercase(),
+                n.trim_start_matches('0').parse::<u32>().unwrap_or(0)
+            );
+            return Some((key, base, apart.to_uppercase()));
+        }
+    }
+    // A name of another sort, with the copy behind it.
+    other_of_pair(t)?;
+    let (base, copy) = t.rsplit_once(' ')?;
+    Some((base.trim().to_lowercase(), base.trim().into(), copy.into()))
+}
+
+/// Drives in the order they're shown, with the ones of a set together: (name of the set, drives).
+/// A drive on its own has no set name.
+pub fn sets<T>(all: Vec<(String, T)>) -> Vec<(Option<String>, Vec<(String, T)>)> {
+    let mut out: Vec<(Option<String>, Option<String>, Vec<(String, T)>)> = Vec::new();
+    for (name, x) in all {
+        let Some((key, base, copy)) = set_of(&name) else {
+            out.push((None, None, vec![(name, x)]));
+            continue;
+        };
+        match out.iter_mut().find(|o| o.0.as_ref() == Some(&key)) {
+            Some(o) => {
+                // "Backup7" reads better than "BACKUP_18".
+                if copy.chars().any(|c| c.is_alphabetic()) {
+                    o.1 = Some(base);
+                }
+                o.2.push((name, x));
+            }
+            None => out.push((Some(key), Some(base), vec![(name, x)])),
+        }
+    }
+    out.into_iter()
+        .map(|(_, base, mut v)| {
+            v.sort_by_cached_key(|(n, _)| {
+                let copy = set_of(n).map(|s| s.2).unwrap_or_default();
+                (copy.chars().any(|c| c.is_ascii_digit()), copy)
+            });
+            (base.filter(|_| v.len() > 1), v)
+        })
+        .collect()
+}
+
 /// The other disk of a pair, if the name ends in A or B.
 pub fn other_of_pair(drive: &str) -> Option<String> {
     let t = drive.trim();
@@ -138,6 +203,50 @@ mod tests {
         assert_eq!(count(1234567), "1,234,567");
         assert_eq!(count(12), "12");
         assert_eq!(plural(1, "file", "files"), "1 file");
+    }
+
+    #[test]
+    fn backup_sets() {
+        let k = |n: &str| set_of(n).map(|s| (s.0, s.2));
+        let is = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(k("Backup7 A"), is("backup7", "A"));
+        assert_eq!(k("BACKUP_07_2"), is("backup7", "2"));
+        assert_eq!(k("backup007"), is("backup7", ""));
+        assert_eq!(k("Backup7b"), is("backup7", "B"));
+        assert_eq!(k("Backup70"), is("backup70", ""));
+        assert_eq!(k("Finals B"), is("finals", "B"));
+        for alone in [
+            "4TB_Studio",
+            "grading_files",
+            "Samsung T7 blue",
+            "WORK SSD",
+            "",
+            "A 1 2 3",
+        ] {
+            assert_eq!(k(alone), None, "{alone}");
+        }
+        let v = [
+            "BACKUP_07_2",
+            "Backup03 A",
+            "Backup7 A",
+            "WORK",
+            "backup003",
+            "Backup4 A",
+        ];
+        let v = sets(v.iter().map(|n| (n.to_string(), ())).collect());
+        let v: Vec<_> = v
+            .into_iter()
+            .map(|(s, d)| (s, d.into_iter().map(|d| d.0).collect::<Vec<_>>().join("+")))
+            .collect();
+        assert_eq!(
+            v,
+            [
+                (Some("Backup7".into()), "Backup7 A+BACKUP_07_2".to_string()),
+                (Some("Backup03".into()), "backup003+Backup03 A".into()),
+                (None, "WORK".into()),
+                (None, "Backup4 A".into()),
+            ]
+        );
     }
 
     #[test]

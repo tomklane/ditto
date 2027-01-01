@@ -52,6 +52,8 @@ pub(super) struct Index {
     made: Option<(String, Option<Status>, usize)>,
     open: HashSet<i64>,
     pub filter: Option<Status>,
+    /// Only what's on the drives of this backup set.
+    pub only: Option<(String, Vec<i64>)>,
     picked: HashSet<i64>,
     last: Option<i64>,
     /// Copies of the row that was clicked last: (drive, path, checked).
@@ -836,8 +838,9 @@ impl App {
             for (i, (drive, on, name)) in self.hits.1.iter().enumerate() {
                 out.push(listed(-1 - i as i64, *drive, name, on.clone(), None));
             }
-        } else if let Some(all) = &self.projects {
-            for (i, p) in all.iter().enumerate() {
+        } else {
+            for (i, p) in self.shown_projects() {
+                let p = &*p;
                 let Some((x, _)) = standing::main_place(p) else {
                     let names: Vec<&str> = p.places.iter().map(|x| x.drive_name.as_str()).collect();
                     out.push(listed(
@@ -911,6 +914,24 @@ impl App {
         }
         self.index.lines = out;
         self.index.made = Some(want);
+    }
+
+    /// The projects on the Index page, each with its place in the whole list.
+    fn shown_projects(&self) -> Vec<(usize, std::borrow::Cow<'_, Project>)> {
+        use std::borrow::Cow;
+        let all = self.projects.as_deref().unwrap_or_default();
+        let Some((_, on)) = &self.index.only else {
+            return all.iter().map(Cow::Borrowed).enumerate().collect();
+        };
+        all.iter()
+            .enumerate()
+            .filter(|(_, p)| p.places.iter().any(|x| on.contains(&x.drive)))
+            .map(|(i, p)| {
+                let mut p = p.clone();
+                p.places.retain(|x| on.contains(&x.drive));
+                (i, Cow::Owned(p))
+            })
+            .collect()
     }
 
     /// What's in an open folder, on every drive that has it.
@@ -1069,10 +1090,21 @@ impl App {
             working(ui, "Reading the index");
             return;
         }
+        if let (Some((name, on)), true) = (self.index.only.clone(), self.query.trim().is_empty()) {
+            let names: Vec<String> = on.iter().map(|d| self.drive_name(*d)).collect();
+            ui.horizontal(|ui| {
+                ui.label(strong(&name).size(20.0));
+                ui.label(RichText::new(names.join(", ")).color(DIM));
+                if ui.button("Show every drive").clicked() {
+                    todo.push(Todo::Work(Do::OnlySet(None)));
+                }
+            });
+            ui.add_space(6.0);
+        }
         ui.horizontal_wrapped(|ui| {
-            let all = self.projects.as_deref().unwrap_or_default();
+            let all = self.shown_projects();
             let mut n: HashMap<Status, usize> = HashMap::new();
-            for p in all {
+            for (_, p) in &all {
                 let s = standing::of_project(p, &self.index.standing);
                 *n.entry(s).or_default() += 1;
             }
@@ -2258,7 +2290,7 @@ fn ring(ui: &mut Ui, on: bool) {
     }
 }
 
-fn triangle(ui: &mut Ui, r: Rect, open: bool) {
+pub(super) fn triangle(ui: &mut Ui, r: Rect, open: bool) {
     let c = r.center();
     let p = if open {
         [(-5.0, -2.5), (5.0, -2.5), (0.0, 4.0)]

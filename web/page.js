@@ -18,7 +18,7 @@ const size = (n) => {
 const many = (n, one, more) => `${n.toLocaleString()} ${n === 1 ? one : more}`;
 const day = (t) => new Date(t * 1000).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 
-let D, P, S, made;
+let D, P, S, sets, made;
 const state = { page: "projects", status: -1, open: new Set(), picked: "", drive: -1, limit: 300 };
 
 // ----- getting the list -----
@@ -37,7 +37,7 @@ async function load() {
       for (let i = 0; i < m.pieces; i++) parts.push(await (await get(`/data/${m.id}-${i}`)).arrayBuffer());
       const text = new Blob(parts).stream().pipeThrough(new DecompressionStream("gzip"));
       const d = await new Response(text).json();
-      D = d.drives; P = d.projects; S = d.statuses; made = m.at;
+      D = d.drives; P = d.projects; S = d.statuses; sets = d.sets; made = m.at;
       return;
     } catch (e) {
       // A new list may be on its way up. That's over within a minute.
@@ -257,31 +257,41 @@ function drives(out) {
     return;
   }
   const cards = el("div", "cards");
-  D.forEach((x, d) => {
+  const whole = (d) => {
+    const x = D[d];
     const c = el("button", "card");
     c.append(el("h2", "", x.name), el("div", "dim", x.backup ? "Backup drive" : "Working drive"));
     if (x.kept) c.append(el("div", "", `Kept: ${x.kept}`));
-    if (x.total) {
-      // A drawing and not a styled box, so the page needs no styles of its own making.
-      const g = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-      g.setAttribute("class", "bar");
-      g.setAttribute("viewBox", "0 0 100 7");
-      g.setAttribute("preserveAspectRatio", "none");
-      const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
-      r.setAttribute("width", 100 * (1 - x.free / x.total));
-      r.setAttribute("height", 7);
-      r.setAttribute("fill", "#6cbec4");
-      g.append(r);
-      c.append(g, el("div", "dim", `${size(x.free)} free of ${size(x.total)}`));
-    }
+    if (x.total) c.append(bar(1 - x.free / x.total), el("div", "dim", `${size(x.free)} free of ${size(x.total)}`));
     c.append(el("div", "dim", x.scanned
       ? `${many(x.k.reduce((n, k, i) => n + (k === DIR ? 0 : x.f[i]), 0), "file", "files")}, indexed ${day(x.scanned)}`
       : `Not scanned yet, ${many(x.listed.length, "name", "names")} from a list`));
     if (x.errors) c.append(el("div", "bad", "Had errors. Its copies don't count"));
-    c.onclick = () => { state.drive = d; draw(); };
-    cards.append(c);
-  });
+    c.onclick = () => { state.drive = d; draw(); $("#list").scrollTop = 0; };
+    return c;
+  };
+  for (const [name, ds] of sets) {
+    if (!name) { cards.append(whole(ds[0])); continue; }
+    const box = el("details", "card set");
+    box.open = state.open.has(`set:${name}`);
+    const s = el("summary");
+    s.append(el("h2", "", name), el("div", "dim", `Backup set, ${many(ds.length, "drive", "drives")}`));
+    box.append(s, ...ds.map(whole));
+    box.ontoggle = () => { box.open ? state.open.add(`set:${name}`) : state.open.delete(`set:${name}`); };
+    cards.append(box);
+  }
   out.push(cards);
+}
+
+function bar(part) {
+  const make = (tag, v) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const k in v) e.setAttribute(k, v[k]);
+    return e;
+  };
+  const g = make("svg", { class: "bar", viewBox: "0 0 100 7", preserveAspectRatio: "none" });
+  g.append(make("rect", { width: 100 * part, height: 7, fill: "#6cbec4" }));
+  return g;
 }
 
 // ----- details -----

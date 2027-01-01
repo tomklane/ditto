@@ -157,25 +157,21 @@ impl Standing {
 
 /// "Backup19 A" and "Backup19 B" → "Backup19 A + B"
 pub fn short(names: &[&str]) -> String {
-    let mut out: Vec<String> = Vec::new();
     let mut done: HashSet<&str> = HashSet::new();
-    for n in names {
-        if !done.insert(n) {
-            continue;
-        }
-        let other = crate::util::other_of_pair(n);
-        let pair = names.iter().find(|x| {
-            !done.contains(*x) && other.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(x))
-        });
-        match pair {
-            Some(p) => {
-                done.insert(p);
-                out.push(format!("{n} + {}", p.rsplit(' ').next().unwrap_or(p)));
+    let once = names.iter().filter(|n| done.insert(n));
+    crate::util::sets(once.map(|n| (n.to_string(), ())).collect())
+        .into_iter()
+        .map(|(_, v)| {
+            let mut t = v[0].0.clone();
+            for (n, _) in &v[1..] {
+                let copy = crate::util::set_of(n).map(|s| s.2).unwrap_or_default();
+                t += " + ";
+                t += if copy.is_empty() { n } else { &copy };
             }
-            None => out.push(n.to_string()),
-        }
-    }
-    out.join(", ")
+            t
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// A drive on the imported list may well hold a copy, even though nobody has scanned it yet.

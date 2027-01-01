@@ -224,6 +224,15 @@ pub fn snapshot(cat: &Catalog, hidden: &[String]) -> Result<Value> {
             "c": checked, "t": stands, "g": copies,
         }));
     }
+    // Which drives share a row: [name of the set or null, drives].
+    let order = drives
+        .iter()
+        .enumerate()
+        .partition::<Vec<_>, _>(|(_, d)| d.role != Role::Backup);
+    let mut sets: Vec<Value> = order.0.iter().map(|(i, _)| json!([null, [i]])).collect();
+    for (name, v) in util::sets(order.1.iter().map(|(i, d)| (d.name.clone(), *i)).collect()) {
+        sets.push(json!([name, v.iter().map(|x| x.1).collect::<Vec<_>>()]));
+    }
     let index: HashMap<i64, usize> = drives.iter().enumerate().map(|(i, d)| (d.id, i)).collect();
     let projects: Vec<Value> = cat
         .projects()?
@@ -245,7 +254,8 @@ pub fn snapshot(cat: &Catalog, hidden: &[String]) -> Result<Value> {
     Ok(json!({
         "v": 1,
         "statuses": Status::ALL.iter().map(|s| json!([s.label(), s.about()])).collect::<Vec<_>>(),
-        "drives": out,
+                "drives": out,
+        "sets": sets,
         "projects": projects,
     }))
 }

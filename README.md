@@ -57,6 +57,8 @@ Every project on every drive, in one list. Search finds files on drives that are
 | Not backed up | No backup |
 | Not scanned yet | Only known from an imported list |
 
+Backup drives with the same number, such as `Backup7 A` and `BACKUP_07_2`, share a row in the list on the left. Click the set to see what's on its drives together, or the arrow to see each drive.
+
 Click something to see every copy of it, when each was verified, and whether its drive is online. When you find an old drive, press **Index** next to it and the list shows what on it is backed up.
 
 **Delete what's archived** clears a working drive. Only files with two verified copies on two different labelled backup drives go, and everything else stays, each with its reason. The backup drives don't have to be plugged in. A check older than a year doesn't count, and neither does a drive that has shown errors. DITTO makes sure each file's size and date haven't changed since the backup, or reads it again in full if you ask.
