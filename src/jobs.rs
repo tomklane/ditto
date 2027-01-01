@@ -1,7 +1,7 @@
 //! Long-running work, off the window's thread.
 
 use crate::backup::{Lane, Report};
-use crate::catalog::{Catalog, Changes, Hash, Todo};
+use crate::catalog::{Catalog, Changes, Hash, Todo, UNREAD};
 use crate::delete::{Erased, Verdict};
 use crate::disk::{read_label, Awake, Buf};
 use crate::fingerprint;
@@ -21,6 +21,11 @@ pub enum Kind {
     Scan,
     Fingerprint,
     Check,
+    /// Reading back copies that were written earlier.
+    Verify,
+    Compare,
+    Delete,
+    Mhl,
     Backup,
     Review,
     Hold,
@@ -43,6 +48,7 @@ impl Kind {
         matches!(
             self,
             Kind::Sort
+                | Kind::Delete
                 | Kind::Backup
                 | Kind::Hold
                 | Kind::PutBack
@@ -56,7 +62,10 @@ impl Kind {
         match self {
             Kind::Scan => "Indexing",
             Kind::Fingerprint => "Fingerprinting",
-            Kind::Check => "Checking",
+            Kind::Check | Kind::Verify => "Verifying",
+            Kind::Compare => "Comparing",
+            Kind::Delete => "Deleting from",
+            Kind::Mhl => "Checking the MHL of",
             Kind::Backup => "Backing up",
             Kind::Review | Kind::Look => "Looking at",
             Kind::Hold => "Moving to Ready to delete:",
@@ -224,6 +233,7 @@ pub fn start_drive(
         move |w| match kind {
             Kind::Scan => run_scan(&catalog, drive, &vol, &w.progress, &w.cancel),
             Kind::Check => run_check(&catalog, drive, &vol, &w.progress, &w.total, &w.cancel),
+            Kind::Verify => run_verify(&catalog, drive, &vol, &w.progress, &w.total, &w.cancel),
             _ => run_fingerprint(&catalog, drive, &vol, &w.progress, &w.total, &w.cancel),
         },
     )
@@ -275,6 +285,29 @@ pub fn run_fingerprint(
         total,
         cancel,
     )
+}
+
+/// Reads back copies that were written earlier without that step.
+pub fn run_verify(
+    catalog: &Path,
+    drive: i64,
+    vol: &Volume,
+    progress: &Progress,
+    total: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
+    let cat = Catalog::open(catalog)?;
+    let named = cat.drives()?.into_iter().any(|d| {
+        d.id == drive
+            && !d.label_id.is_empty()
+            && read_label(&vol.mount).is_some_and(|l| l.id == d.label_id)
+    });
+    if !named {
+        bail!("This disk doesn't carry its DITTO label, so DITTO can't tell which one it is");
+    }
+    let todo = cat.unread(drive)?;
+    drop(cat);
+    read_all(catalog, drive, vol, todo, "check", progress, total, cancel)
 }
 
 /// Reads every file again and compares it with its fingerprint. Carries on where a stopped check
@@ -354,15 +387,22 @@ fn read_all(
         });
         match r {
             Ok(h) => {
+                if t.hash == Some(h) && labelled {
+                    cat.mark_read(drive, &shown, t.seq.as_ref(), now())?;
+                }
                 if t.hash.is_some_and(|k| k != h) {
                     damaged += 1;
                     cat.forget_read(drive, &shown, t.seq.as_ref())?;
                     problems.retain(|(p, _)| *p != shown);
                     problems.push((
                         shown,
-                        "Its contents changed since the last check, but its date didn't. The copy \
-                         on this drive may be damaged"
-                            .into(),
+                        if t.checked == UNREAD {
+                            "This copy doesn't match the original. Back it up again to replace it"
+                        } else {
+                            "Its contents changed since the last check, but its date didn't. The \
+                             copy on this drive may be damaged"
+                        }
+                        .into(),
                     ));
                 }
                 // The new fingerprint is saved as it is: a damaged file then no longer matches the

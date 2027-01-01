@@ -32,6 +32,8 @@ fn setup() -> (T, PathBuf) {
     let p = Default::default();
     let db = t.db();
     let r = ditto::backup::run(Backup {
+        placed: vec![],
+        verify: true,
         catalog: &db,
         name: "harbor".into(),
         sources: vec![src.clone()],
@@ -350,6 +352,8 @@ fn copy(t: &T, src: &Path, sorted: Option<reorg::Sorted>, to: &[&str]) -> ditto:
     let p = Default::default();
     let db = t.db();
     ditto::backup::run(Backup {
+        placed: vec![],
+        verify: true,
         catalog: &db,
         name: "show".into(),
         sources: vec![src.to_path_buf()],

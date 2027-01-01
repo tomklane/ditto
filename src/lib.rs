@@ -10,6 +10,8 @@ pub mod disk;
 pub mod fingerprint;
 pub mod jobs;
 pub mod mcp;
+pub mod mhl;
+pub mod pair;
 pub mod reorg;
 pub mod resolve;
 pub mod safety;

@@ -14,14 +14,21 @@ use crate::volumes::Volume;
 use anyhow::{bail, Context, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+/// Where new files land until they're sorted.
+pub const DOWNLOADS: &str = "00_downloads";
+/// Raw stringouts and turnovers: footage that somebody else has already cut together.
+pub const STRINGOUTS: &str = "01_cam_orig/stringouts";
+
 /// The standard layout. Exports are split because finals must be easy to find.
 pub const FOLDERS: &[&str] = &[
+    DOWNLOADS,
     "01_cam_orig",
+    STRINGOUTS,
     "02_cam_orig_trim",
     "03_audio",
     "04_editorial",
@@ -67,6 +74,17 @@ const NAMES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        STRINGOUTS,
+        &[
+            "stringout",
+            "stringouts",
+            "rawstringout",
+            "rawstringouts",
+            "turnover",
+            "turnovers",
+        ],
+    ),
+    (
         "02_cam_orig_trim",
         &["camorigtrim", "trimmed", "consolidated", "mediamanaged"],
     ),
@@ -109,8 +127,6 @@ const NAMES: &[(&str, &[&str])] = &[
             "aaf",
             "aafs",
             "conform",
-            "turnover",
-            "turnovers",
             "offline",
             "projectfiles",
             "references",
@@ -325,6 +341,74 @@ pub struct Plan {
     pub project: String,
     pub new_name: String,
     pub units: Vec<Unit>,
+    /// Folders this project calls something else: standard folder → its own name for it.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
+    /// Folders added for this project only.
+    #[serde(default)]
+    pub extra: Vec<String>,
+}
+
+impl Plan {
+    /// Every folder things can go in, as the keys used in [`Unit::to`].
+    pub fn folders(&self) -> Vec<String> {
+        let mut v: Vec<String> = FOLDERS.iter().map(|f| f.to_string()).collect();
+        v.extend(self.extra.iter().cloned());
+        v
+    }
+
+    /// The last part of a folder's name, as this project calls it.
+    pub fn name_of(&self, key: &str) -> String {
+        self.names
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.rsplit('/').next().unwrap_or(key).to_string())
+    }
+
+    /// The whole path of a folder inside the project.
+    pub fn shown(&self, key: &str) -> String {
+        match key.rsplit_once('/') {
+            Some((up, _)) => format!("{}/{}", self.shown(up), self.name_of(key)),
+            None => self.name_of(key),
+        }
+    }
+
+    /// Adds a folder and returns its key.
+    pub fn add_folder(&mut self) -> String {
+        let taken: HashSet<String> = self.folders().into_iter().collect();
+        let key = (1..)
+            .map(|n| format!("new_folder_{n}"))
+            .find(|k| !taken.contains(k))
+            .unwrap();
+        self.extra.push(key.clone());
+        key
+    }
+
+    fn check_names(&self) -> Result<()> {
+        let mut seen: HashMap<String, String> = HashMap::new();
+        for key in self.folders() {
+            let n = self.name_of(&key);
+            if n.trim().is_empty() {
+                bail!("Give {key} a name");
+            }
+            if n.contains(['/', '\\']) || crate::backup::unsafe_name(&n).is_some() {
+                bail!("\"{n}\" can't be used as a folder name");
+            }
+            if n.starts_with('.')
+                || n.to_lowercase() == crate::mhl::FOLDER
+                || scan::is_system_dir(&n)
+            {
+                bail!("\"{n}\" is kept for something else. Choose another folder name");
+            }
+            if seen
+                .insert(path_key(&self.shown(&key)).to_lowercase(), n.clone())
+                .is_some()
+            {
+                bail!("Two folders are called {n}");
+            }
+        }
+        Ok(())
+    }
 }
 
 fn word(s: &str) -> String {
@@ -383,6 +467,17 @@ pub fn propose(cat: &Catalog, drive: i64, project: &str) -> Result<Plan> {
         .context("Choose a folder at the top of a drive")?;
     let mut units = Vec::new();
     for e in cat.children(drive, Some(top.id))? {
+        if e.name == crate::mhl::FOLDER && e.kind == DIR {
+            // A hash list has to stay at the top of its project.
+            continue;
+        }
+        if e.name == DOWNLOADS && e.kind == DIR {
+            // Whatever is waiting in here is what needs sorting.
+            for c in cat.children(drive, Some(e.id))? {
+                suggest(cat, &c, DOWNLOADS, &mut units)?;
+            }
+            continue;
+        }
         suggest(cat, &e, "", &mut units)?;
     }
     // A folder that mixes kinds, such as an episode, is opened up so each part finds its place.
@@ -414,6 +509,8 @@ pub fn propose(cat: &Catalog, drive: i64, project: &str) -> Result<Plan> {
             format!("{}_{name}", &crate::util::date(top.mtime)[..7])
         },
         units,
+        names: BTreeMap::new(),
+        extra: vec![],
     })
 }
 
@@ -422,9 +519,17 @@ fn suggest(cat: &Catalog, e: &Entry, above: &str, out: &mut Vec<Unit>) -> Result
     let to = if above.is_empty() && FOLDERS.contains(&e.name.as_str()) {
         Some(e.name.clone())
     } else if e.kind == DIR {
-        by_name(&e.name).or(all_one_kind(cat, e)?).map(String::from)
+        by_name(&e.name)
+            .or(is_stringout(&e.name).then_some(STRINGOUTS))
+            .or(all_one_kind(cat, e)?)
+            .map(String::from)
     } else {
-        by_type(&e.name).map(String::from)
+        match by_type(&e.name) {
+            None | Some("01_cam_orig") if is_stringout(&e.name) && is_movie(&e.name) => {
+                Some(STRINGOUTS.to_string())
+            }
+            t => t.map(String::from),
+        }
     };
     out.push(Unit {
         from,
@@ -434,6 +539,19 @@ fn suggest(cat: &Catalog, e: &Entry, above: &str, out: &mut Vec<Unit>) -> Result
         to,
     });
     Ok(())
+}
+
+/// "Turnover_0412" or "ep102 raw stringout v2".
+fn is_stringout(name: &str) -> bool {
+    let w = word(name);
+    w.contains("stringout") || w.starts_with("turnover")
+}
+
+fn is_movie(name: &str) -> bool {
+    by_type(name) == Some("01_cam_orig")
+        || name.rsplit_once('.').is_some_and(|(_, x)| {
+            ["mov", "mxf", "mp4", "m4v", "avi", "mts"].contains(&x.to_lowercase().as_str())
+        })
 }
 
 /// The folder for a directory whose files all belong together, by type.
@@ -498,6 +616,8 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
     if let Some(why) = crate::backup::unsafe_name(&plan.new_name) {
         bail!("{why}");
     }
+    plan.check_names()?;
+    let folders = plan.folders();
     let tree = cat.tree(drive, &plan.project)?;
     if tree.is_empty() {
         bail!("DITTO lost track of this project. Start sorting it again");
@@ -515,20 +635,20 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
         let to =
             u.to.as_deref()
                 .with_context(|| format!("Choose where {} goes", u.from))?;
-        if !FOLDERS.contains(&to) {
-            bail!("{to} isn't one of the standard folders");
+        if !folders.iter().any(|f| f == to) {
+            bail!("{to} isn't one of this project's folders");
         }
         goes.entry(to).or_default().push(u);
     }
     let mut out: Vec<(String, String)> = Vec::new();
     let mut inside: Vec<(String, String)> = Vec::new();
-    for to in FOLDERS {
+    for to in folders.iter().map(String::as_str) {
         let Some(v) = goes.get(to) else { continue };
-        let target = join(&plan.new_name, to);
+        let target = join(&plan.new_name, &plan.shown(to));
         // The one folder that can become the standard folder itself.
         let become_it = v
             .iter()
-            .find(|u| u.is_dir && u.from == *to)
+            .find(|u| u.is_dir && u.from == to)
             .or_else(|| {
                 let mut c = v.iter().filter(|u| {
                     u.is_dir
@@ -551,10 +671,10 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
                             .filter(|a| !a.is_empty())
                             .unwrap_or(name),
                     )
-                }) && FOLDERS
+                }) && folders
                     .iter()
-                    .filter_map(|f| f.strip_prefix(to)?.strip_prefix('/'))
-                    .all(|sub| !goes.contains_key(join(to, sub).as_str()) || clear(sub))
+                    .filter(|f| f.strip_prefix(to).is_some_and(|r| r.starts_with('/')))
+                    .all(|sub| !goes.contains_key(sub.as_str()) || clear(&plan.name_of(sub)))
             });
         for u in v {
             let old = join(&plan.project, &u.from);

@@ -7,9 +7,11 @@
 //!
 //! There is no timer, no automatic clean-up, and no way to skip the checks.
 
-use crate::catalog::{same_time, Catalog, Hash};
+use crate::backup::Target;
+use crate::catalog::{same_time, Catalog, Hash, Role, UNREAD};
 use crate::disk::{self, Awake, Buf, HOLD_DIR, OWN_DIR};
 use crate::fingerprint::{self, Frames};
+use crate::pair::{self, Against};
 use crate::safety::{self, path_key, within, Judge, ReadFile};
 use crate::scan::{self, join, Node, Progress, Seq, FILE, LINK, SEQUENCE};
 use crate::util::{now, plural, size};
@@ -233,7 +235,7 @@ fn known_hash(
     if let Some(e) = tree.get(&path_key(at)) {
         if e.kind == n.kind && e.size == n.size && e.files == n.files && same_time(e.mtime, n.mtime)
         {
-            if let Some(h) = e.hash {
+            if let Some(h) = e.hash.filter(|_| e.checked != UNREAD) {
                 return Ok(Some(h));
             }
         }
@@ -257,7 +259,7 @@ fn known_hash(
         }
         _ => Ok(cat
             .read_file(drive, at)?
-            .filter(|r| r.size == n.size && r.mtime == n.mtime)
+            .filter(|r| r.size == n.size && r.mtime == n.mtime && r.checked != UNREAD)
             .map(|r| r.hash)),
     }
 }
@@ -310,6 +312,29 @@ pub fn review(
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> Result<Vec<Verdict>> {
+    look(catalog, items, mounted, false, progress, cancel)
+}
+
+/// The same, for clearing a working drive while the backups may be on a shelf. It goes by what
+/// was verified before, and leaves out every drive that has shown errors since.
+pub fn archived(
+    catalog: &Path,
+    items: &[PathBuf],
+    mounted: &[(i64, Volume)],
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Result<Vec<Verdict>> {
+    look(catalog, items, mounted, true, progress, cancel)
+}
+
+fn look(
+    catalog: &Path,
+    items: &[PathBuf],
+    mounted: &[(i64, Volume)],
+    by_record: bool,
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Result<Vec<Verdict>> {
     let _awake = Awake::new();
     let mut cat = Catalog::open(catalog)?;
     let mut items: Vec<PathBuf> = items.to_vec();
@@ -354,6 +379,13 @@ pub fn review(
             ));
             out.push(v);
             continue;
+        }
+        if by_record {
+            if let Some(why) = not_working(&cat, *drive)? {
+                v.locked.push((String::new(), why));
+                out.push(v);
+                continue;
+            }
         }
         if let Some(why) = protected(item, rel, *drive, catalog, mounted) {
             v.locked.push((String::new(), why));
@@ -425,14 +457,17 @@ pub fn review(
             };
             nodes.push((n, p, h));
         }
-        let judge = Judge::new(&cat, going.clone())?.look(mounted, &items);
+        let mut judge = Judge::new(&cat, going.clone())?.look(mounted, &items);
+        if by_record {
+            judge = judge.by_record()?;
+        }
         let mut kept: HashSet<String> = HashSet::new();
         for (n, p, h) in nodes {
             match judge.copies(n.kind, n.size, &h)? {
                 Err(why) => v.locked.push((p, why)),
                 Ok(copies) => {
                     // What's on a plugged-in drive was just seen to be there.
-                    if !copies.iter().any(|c| judge.volume(c.drive).is_some()) {
+                    if !by_record && !copies.iter().any(|c| judge.volume(c.drive).is_some()) {
                         let mut names: Vec<_> =
                             copies.iter().map(|c| c.drive_name.clone()).collect();
                         names.dedup();
@@ -467,6 +502,20 @@ pub fn review(
         out.push(v);
     }
     Ok(out)
+}
+
+/// Only working drives are cleared in one step.
+fn not_working(cat: &Catalog, drive: i64) -> Result<Option<String>> {
+    Ok(cat
+        .drives()?
+        .into_iter()
+        .find(|d| d.id == drive && d.role == Role::Backup)
+        .map(|d| {
+            format!(
+                "{} is a backup drive. If you work from it, change that in the drive's details",
+                d.name
+            )
+        }))
 }
 
 /// Things that can't be chosen at all.
@@ -914,6 +963,353 @@ pub fn erase(
         )?;
     }
     Ok(out)
+}
+
+// ----- in one step ----------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cleared {
+    pub files: u64,
+    pub size: u64,
+    /// What stayed, and why: (path, why).
+    pub kept: Vec<(String, String)>,
+}
+
+/// Deletes what's archived from working folders, and leaves everything else. Nothing has to be
+/// plugged in but the working drive. Each file is looked up again right before it goes.
+///
+/// `reread` reads every file first and compares it with its hash; if one is wrong, nothing goes.
+#[allow(clippy::too_many_arguments)]
+pub fn clear(
+    catalog: &Path,
+    items: &[PathBuf],
+    mounted: &[(i64, Volume)],
+    reread: bool,
+    progress: &Progress,
+    total: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<Cleared> {
+    let _awake = Awake::new();
+    let verdicts = archived(catalog, items, mounted, progress, cancel)?;
+    if reread {
+        total.store(
+            progress.bytes.load(Ordering::Relaxed)
+                + verdicts
+                    .iter()
+                    .flat_map(|v| &v.parts)
+                    .map(|p| p.size)
+                    .sum::<u64>(),
+            Ordering::Relaxed,
+        );
+        let mut buf = Buf::new(4 << 20);
+        for v in &verdicts {
+            for p in &v.parts {
+                let shown = join(&v.path.display().to_string(), &p.path);
+                *progress.now.lock().unwrap() = format!("Reading {shown}");
+                let got = read_node(&v.path, &p.path, &node_of(p), &mut buf, cancel, &mut |b| {
+                    progress.bytes.fetch_add(b, Ordering::Relaxed);
+                })
+                .with_context(|| format!("Nothing was deleted. {shown}"))?;
+                if disk::hex(&got) != p.hash {
+                    bail!("Nothing was deleted. {shown} isn't the same as its backups. Back it up again first");
+                }
+            }
+        }
+    }
+    let mut cat = Catalog::open(catalog)?;
+    let mut out = Cleared::default();
+    for v in &verdicts {
+        let name = |p: &str| {
+            let top = v.path.file_name().unwrap_or_default().to_string_lossy();
+            if p.is_empty() {
+                top.into_owned()
+            } else {
+                join(&top, p)
+            }
+        };
+        out.kept
+            .extend(v.locked.iter().map(|(p, w)| (name(p), w.clone())));
+        if v.locked.iter().any(|(p, _)| p.is_empty()) {
+            continue;
+        }
+        take(
+            catalog, &mut cat, v, mounted, "Deleted", progress, cancel, &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+/// Deletes a working folder after a compare by name, size and date found all of it on two backup
+/// drives. The compare is done again here, so it's never older than this delete.
+#[allow(clippy::too_many_arguments)]
+pub fn clear_compared(
+    catalog: &Path,
+    folder: &Path,
+    targets: &[Target],
+    mounted: &[(i64, Volume)],
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Result<Cleared> {
+    let _awake = Awake::new();
+    let a = compare(catalog, folder, targets, mounted, progress, cancel)?;
+    if let Some((p, why)) = a.stuck.first() {
+        bail!("Nothing was deleted. {p}: {why}");
+    }
+    for s in &a.sides {
+        let first = s
+            .missing
+            .first()
+            .map(|i| (i.path.clone(), "missing".to_string()))
+            .or(s.differ.first().cloned());
+        if let Some((p, why)) = first {
+            bail!("Nothing was deleted. On {}, {p}: {why}", s.name);
+        }
+    }
+    if !a.complete() {
+        bail!("Nothing was deleted. The compare has to find everything on two drives");
+    }
+    let mut cat = Catalog::open(catalog)?;
+    let (drive, rel) =
+        safety::locate(mounted, folder).unwrap_or_else(|| (0, folder.display().to_string()));
+    let v = Verdict {
+        path: folder.into(),
+        is_dir: true,
+        drive,
+        rel,
+        size: a.size,
+        files: a.files,
+        parts: a
+            .items
+            .iter()
+            .map(|i| Part {
+                path: i.path.clone(),
+                kind: i.kind,
+                size: i.size,
+                mtime: i.mtime,
+                files: i.files,
+                seq: i.seq.as_ref().map(Seq::encode),
+                hash: i.hash.map(|h| disk::hex(&h)).unwrap_or_default(),
+            })
+            .collect(),
+        kept_on: a.sides.iter().map(|s| s.name.clone()).collect(),
+        ..Default::default()
+    };
+    let mut out = Cleared::default();
+    take(
+        catalog,
+        &mut cat,
+        &v,
+        mounted,
+        "Deleted after a compare",
+        progress,
+        cancel,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// A compare for a folder that somebody wants to delete.
+pub fn compare(
+    catalog: &Path,
+    folder: &Path,
+    targets: &[Target],
+    mounted: &[(i64, Volume)],
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Result<Against> {
+    let cat = Catalog::open(catalog)?;
+    if !folder.is_dir() {
+        bail!("Choose a folder");
+    }
+    let at = safety::locate(mounted, folder);
+    let named = safety::labelled_above(&cat, folder)?;
+    if let Some(d) = named.or(at.as_ref().map(|a| a.0)) {
+        if let Some(why) = not_working(&cat, d)? {
+            bail!("{why}");
+        }
+    }
+    let real = fs::canonicalize(folder)?;
+    for t in targets {
+        if fs::canonicalize(&t.vol.mount)
+            .is_ok_and(|m| real.starts_with(&m) || m.starts_with(&real))
+        {
+            bail!("That folder is on one of the backup drives");
+        }
+    }
+    let (drive, rel) = at.unwrap_or_else(|| (0, folder.display().to_string()));
+    if let Some(why) = protected(folder, &rel, drive, catalog, mounted) {
+        bail!("{why}");
+    }
+    let mut a = pair::against(catalog, folder, targets, mounted, progress, cancel)?;
+    // Anything the index leaves out, such as a hidden file, has no backup.
+    for l in list(folder, cancel)?.locked {
+        if !a.stuck.contains(&l) {
+            a.stuck.push(l);
+        }
+    }
+    Ok(a)
+}
+
+fn node_of(p: &Part) -> Node {
+    Node {
+        parent: None,
+        name: p.path.rsplit('/').next().unwrap_or("").into(),
+        kind: p.kind,
+        size: p.size,
+        mtime: p.mtime,
+        files: p.files,
+        seq: p.seq.as_deref().and_then(Seq::decode),
+        incomplete: false,
+        sig: None,
+    }
+}
+
+/// Removes the listed parts of one item, one file at a time.
+#[allow(clippy::too_many_arguments)]
+fn take(
+    catalog: &Path,
+    cat: &mut Catalog,
+    v: &Verdict,
+    mounted: &[(i64, Volume)],
+    what: &str,
+    progress: &Progress,
+    cancel: &AtomicBool,
+    out: &mut Cleared,
+) -> Result<()> {
+    if v.parts.is_empty() {
+        return Ok(());
+    }
+    let junk = list(&v.path, cancel)?.junk;
+    let id = disk::new_id();
+    let name = v.path.file_name().unwrap_or_default().to_string_lossy();
+    // Written down before anything goes.
+    disk::write_small(
+        &catalog
+            .parent()
+            .context("No catalog folder")?
+            .join("deleted")
+            .join(format!("{id}.json")),
+        &serde_json::to_vec_pretty(&Manifest {
+            id: id.clone(),
+            at: now(),
+            original: v.path.display().to_string(),
+            name: name.to_string(),
+            parts: v.parts.clone(),
+        })?,
+    )?;
+    if v.drive > 0 {
+        let gone: HashSet<String> = v
+            .parts
+            .iter()
+            .map(|p| {
+                path_key(&if p.path.is_empty() {
+                    v.rel.clone()
+                } else {
+                    join(&v.rel, &p.path)
+                })
+            })
+            .collect();
+        cat.forget_files(v.drive, &v.rel, &gone)?;
+    }
+    let (mut files_gone, mut size_gone) = (0, 0);
+    for p in &v.parts {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let shown = if p.path.is_empty() {
+            name.to_string()
+        } else {
+            join(&name, &p.path)
+        };
+        *progress.now.lock().unwrap() = format!("Deleting {shown}");
+        let seq = p.seq.as_deref().and_then(Seq::decode);
+        let files = if p.path.is_empty() {
+            vec![v.path.clone()]
+        } else {
+            safety::files_of(&v.path, &p.path, p.kind, seq.as_ref())
+        };
+        let meta: Vec<_> = files
+            .iter()
+            .filter_map(|f| fs::symlink_metadata(f).ok())
+            .collect();
+        let sum: u64 = meta.iter().map(|m| m.len()).sum();
+        let newest = meta.iter().map(mtime_of).max().unwrap_or(0);
+        if meta.len() != files.len()
+            || files.len() as u64 != p.files
+            || sum != p.size
+            || !same_time(newest, p.mtime)
+        {
+            out.kept
+                .push((shown, "It changed at the last moment".into()));
+            continue;
+        }
+        let mut all = true;
+        for f in files {
+            match remove(&f) {
+                Ok(()) => files_gone += 1,
+                Err(e) => {
+                    all = false;
+                    out.kept
+                        .push((f.display().to_string(), format!("Can't be deleted: {e}")));
+                }
+            }
+        }
+        if all {
+            size_gone += p.size;
+        }
+    }
+    if v.is_dir {
+        sweep(&v.path, &junk.into_iter().collect());
+    }
+    out.files += files_gone;
+    out.size += size_gone;
+    cat.log(
+        what,
+        &format!(
+            "{} ({}, {})",
+            v.path.display(),
+            plural(files_gone, "file", "files"),
+            size(size_gone)
+        ),
+    )?;
+    if let Some((d, vol)) = mounted.iter().find(|(d, _)| *d == v.drive) {
+        crate::backup::rescan(cat, *d, vol)?;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Stopped");
+    }
+    Ok(())
+}
+
+/// Removes folders that are empty now, along with the system's leftovers in them. Finder's notes
+/// about a file go when that file is gone.
+fn sweep(top: &Path, junk: &HashSet<PathBuf>) {
+    for j in junk {
+        let about = j
+            .file_name()
+            .and_then(|n| n.to_str()?.strip_prefix("._"))
+            .map(|n| j.with_file_name(n));
+        if about.is_some_and(|a| fs::symlink_metadata(a).is_err()) {
+            let _ = remove(j);
+        }
+    }
+    let dirs: Vec<PathBuf> = walkdir::WalkDir::new(top)
+        .contents_first(true)
+        .into_iter()
+        .flatten()
+        .filter(|e| e.file_type().is_dir())
+        .map(|e| e.into_path())
+        .collect();
+    for d in dirs {
+        let Ok(r) = fs::read_dir(&d) else { continue };
+        let left: Vec<PathBuf> = r.flatten().map(|e| e.path()).collect();
+        if left.iter().all(|p| junk.contains(p)) {
+            for p in &left {
+                let _ = remove(p);
+            }
+            let _ = fs::remove_dir(d);
+        }
+    }
 }
 
 fn remove(p: &Path) -> std::io::Result<()> {

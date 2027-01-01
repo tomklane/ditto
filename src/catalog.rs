@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::Xxh3;
 
 pub type Hash = [u8; 16];
+/// In place of the time of a check: this copy was written but never read back. Its fingerprint
+/// is the original's, so it says what the copy should be, not what it is.
+pub const UNREAD: i64 = -1;
 const SCHEMA: i32 = 3;
 /// Files smaller than this aren't listed as duplicates.
 pub const MIN_DUPLICATE: u64 = 1_000_000;
@@ -220,6 +223,7 @@ pub struct Todo {
     pub files: u64,
     pub seq: Option<Seq>,
     pub hash: Option<Hash>,
+    pub checked: i64,
 }
 
 /// `content` is the same for two folders with the same files, however they're arranged.
@@ -422,7 +426,7 @@ impl Catalog {
     pub fn drives(&self) -> Result<Vec<Drive>> {
         let mut st = self.db.prepare(
             "SELECT d.id,d.name,d.label,d.ids,d.fs,d.total,d.free,d.location,d.notes,d.scanned,d.files,d.size,
-                (SELECT COALESCE(SUM(size),0) FROM entries WHERE drive=d.id AND hash IS NOT NULL AND kind IN (1,2)),
+                (SELECT COALESCE(SUM(size),0) FROM entries WHERE drive=d.id AND hash IS NOT NULL AND checked>=0 AND kind IN (1,2)),
                 (SELECT COUNT(*) FROM problems WHERE drive=d.id),
                 (SELECT COUNT(*) FROM listed WHERE drive=d.id),
                 d.label_id,d.disk,d.role,d.check_from,
@@ -760,6 +764,11 @@ impl Catalog {
         self.todo(drive, |e| e.hash.is_none())
     }
 
+    /// Copies that were written but not read back yet.
+    pub fn unread(&self, drive: i64) -> Result<Vec<Todo>> {
+        self.todo(drive, |e| e.checked == UNREAD)
+    }
+
     /// Files that haven't been read in full since `from`.
     pub fn not_checked_since(&self, drive: i64, from: i64) -> Result<Vec<Todo>> {
         self.todo(drive, |e| e.checked < from.max(1))
@@ -781,6 +790,7 @@ impl Catalog {
                 files: e.files,
                 seq: e.seq,
                 hash: e.hash,
+                checked: e.checked,
             })
             .collect())
     }
@@ -876,7 +886,10 @@ impl Catalog {
                     }
                     h
                 } else {
-                    let h = if e.kind == FILE || e.kind == SEQUENCE {
+                    let h = if e.checked == UNREAD {
+                        // Nobody knows yet what's really in it.
+                        None
+                    } else if e.kind == FILE || e.kind == SEQUENCE {
                         e.hash
                     } else {
                         Some([0; 16])
@@ -889,6 +902,10 @@ impl Catalog {
                         (h, x.digest128())
                     })
                 };
+                if e.kind == DIR && e.name == crate::mhl::FOLDER {
+                    // A hash list describes the project. It isn't part of it.
+                    continue;
+                }
                 if let Some(p) = e.parent {
                     let slot = kids.entry(p).or_insert_with(|| Some(Default::default()));
                     match (mine, slot.as_mut()) {
@@ -1399,11 +1416,11 @@ impl Catalog {
     pub fn copies_of(&self, entries: &[Entry]) -> Result<HashMap<i64, usize>> {
         let mut st = self.db.prepare_cached(
             "SELECT COUNT(DISTINCT e.drive) FROM entries e JOIN drives d ON d.id=e.drive
-             WHERE e.hash=?1 AND e.size=?2 AND d.role='backup'",
+             WHERE e.hash=?1 AND e.size=?2 AND e.checked>=0 AND d.role='backup'",
         )?;
         let mut folders = self.db.prepare_cached(
             "SELECT COUNT(DISTINCT e.drive) FROM entries e JOIN drives d ON d.id=e.drive
-             WHERE e.content=?1 AND e.size=?2 AND e.kind=0 AND d.role='backup'",
+             WHERE e.content=?1 AND ?2>0 AND e.kind=0 AND d.role='backup'",
         )?;
         let mut out = HashMap::new();
         for e in entries {
@@ -1430,7 +1447,7 @@ impl Catalog {
         }
         if let Some(h) = e.hash {
             let mut st = self.db.prepare(&format!(
-                "SELECT {ENTRY} FROM entries e WHERE e.hash=?1 AND e.size=?2 AND e.id<>?3 LIMIT 200"
+                "SELECT {ENTRY} FROM entries e WHERE e.hash=?1 AND e.size=?2 AND e.checked>=0 AND e.id<>?3 LIMIT 200"
             ))?;
             for r in st.query_map(params![&h[..], e.size as i64, e.id], entry)? {
                 out.push((r?, true));

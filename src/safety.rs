@@ -11,7 +11,7 @@ use crate::util::now;
 use crate::volumes::Volume;
 use anyhow::{bail, Context, Result};
 use rusqlite::{params, OptionalExtension};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -62,6 +62,8 @@ pub struct Judge<'a> {
     here: HashMap<i64, Volume>,
     /// The real location of what's being deleted, whatever path it was chosen by.
     gone: Vec<PathBuf>,
+    /// Drives whose copies don't count because of errors, when going by the records alone.
+    sick: HashSet<i64>,
 }
 
 impl<'a> Judge<'a> {
@@ -77,7 +79,19 @@ impl<'a> Judge<'a> {
             now,
             here: HashMap::new(),
             gone: vec![],
+            sick: HashSet::new(),
         })
+    }
+
+    /// For going by DITTO's records, without reading the copies again. A drive that had even one
+    /// file that couldn't be read or didn't match isn't taken at its word about the others.
+    pub fn by_record(mut self) -> Result<Judge<'a>> {
+        for id in self.drives.keys() {
+            if !self.cat.problems_of(*id, "check")?.is_empty() {
+                self.sick.insert(*id);
+            }
+        }
+        Ok(self)
     }
 
     /// Also looks at the disks themselves, not only at the index: copies on plugged-in drives have
@@ -148,11 +162,15 @@ impl<'a> Judge<'a> {
             {
                 continue;
             }
-            let bad = if d.label_id.is_empty() {
+            let bad = if self.sick.contains(&d.id) {
+                Some(format!("{} had errors when it was last verified", d.name))
+            } else if d.label_id.is_empty() {
                 Some(format!("{} has no label yet", d.name))
             } else if d.disk.is_empty() {
                 Some(format!("{} isn't a drive DITTO can identify", d.name))
-            } else if e.checked == 0 {
+            } else if e.checked == crate::catalog::UNREAD {
+                Some(format!("the copy on {} is waiting to be verified", d.name))
+            } else if e.checked <= 0 {
                 Some(format!("the copy on {} hasn't been checked", d.name))
             } else if self.now - e.checked > MAX_AGE {
                 Some(format!(
@@ -293,15 +311,21 @@ impl Catalog {
         for clear in ["entries", "read_files"] {
             tx.execute(
                 &format!(
-                    "UPDATE {clear} SET checked=0 WHERE drive IN
+                    "UPDATE {clear} SET checked=MIN(checked,0) WHERE drive IN
                         (SELECT id FROM drives WHERE label_id=?1 AND label_id<>'')"
                 ),
                 [before],
             )?;
         }
         // A new label also starts this drive's checks afresh.
-        tx.execute("UPDATE entries SET checked=0 WHERE drive=?1", [drive])?;
-        tx.execute("UPDATE read_files SET checked=0 WHERE drive=?1", [drive])?;
+        tx.execute(
+            "UPDATE entries SET checked=MIN(checked,0) WHERE drive=?1",
+            [drive],
+        )?;
+        tx.execute(
+            "UPDATE read_files SET checked=MIN(checked,0) WHERE drive=?1",
+            [drive],
+        )?;
         tx.execute(
             "UPDATE drives SET label_id=?2, disk=?3 WHERE id=?1",
             params![drive, label.id, disk],
@@ -337,6 +361,56 @@ impl Catalog {
                     f.checked
                 ])?;
             }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A copy was read and is what it should be, so its files count as checked too.
+    pub fn mark_read(&self, drive: i64, path: &str, seq: Option<&Seq>, at: i64) -> Result<()> {
+        let mut st = self
+            .db
+            .prepare_cached("UPDATE read_files SET checked=?3 WHERE drive=?1 AND path=?2")?;
+        match seq {
+            None => {
+                st.execute(params![drive, path_key(path), at])?;
+            }
+            Some(q) => {
+                let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+                for n in q.first..=q.last {
+                    if let Some(f) = q.frame_name(name, n) {
+                        st.execute(params![drive, path_key(&join(folder, &f)), at])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes single files out of the index, all at once.
+    pub fn forget_files(&mut self, drive: i64, top: &str, gone: &HashSet<String>) -> Result<()> {
+        let mut ids = Vec::new();
+        let mut dirs = Vec::new();
+        for (e, p) in self.tree(drive, top)? {
+            if e.kind == DIR {
+                dirs.push(e.id);
+            } else if gone.contains(&path_key(&p)) {
+                ids.push(e.id);
+                self.forget_read(drive, &p, e.seq.as_ref())?;
+            }
+        }
+        if let Some(e) = self.entry_at(drive, top)? {
+            dirs.extend(self.ancestors(e.id)?.into_iter().map(|e| e.id));
+        }
+        let tx = self.db.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM entries WHERE id=?1", [id])?;
+        }
+        for id in dirs {
+            tx.execute(
+                "UPDATE entries SET hash=NULL, sig=NULL, content=NULL WHERE id=?1",
+                [id],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -424,7 +498,10 @@ impl Catalog {
             };
             if let Some((hash, checked)) = new {
                 // Copying always records its read after any earlier check, so on a tie it's newer.
-                if e.hash.is_none() || checked >= e.checked {
+                if e.hash.is_none()
+                    || checked >= e.checked
+                    || (checked == crate::catalog::UNREAD && e.hash != Some(hash))
+                {
                     set.push((e.id, hash, checked));
                 }
             }

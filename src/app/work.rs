@@ -871,6 +871,8 @@ impl App {
         let cat = self.cat.path().to_owned();
         self.begin(Kind::Backup, name.clone(), mounts, lanes, move |w| {
             Ok(Outcome::BackedUp(backup::run(Backup {
+                placed: vec![],
+                verify: true,
                 catalog: &cat,
                 name,
                 sources,

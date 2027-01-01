@@ -38,6 +38,8 @@ fn go(t: &T, src: &Path, to: &[&str], fault: Option<Arc<Fault>>) -> anyhow::Resu
     let p = Default::default();
     let db = t.db();
     ditto::backup::run(Backup {
+        placed: vec![],
+        verify: true,
         catalog: &db,
         name: "harbor".into(),
         sources: vec![src.to_path_buf()],

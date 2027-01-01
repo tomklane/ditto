@@ -5,7 +5,7 @@
 //! name when it matches the original. Nothing on a backup drive is ever written over: if a file
 //! there is different, it moves to `_older_versions` first.
 
-use crate::catalog::{same_time, Catalog, Drive, Hash, Role};
+use crate::catalog::{same_time, Catalog, Drive, Hash, Role, UNREAD};
 use crate::disk::{self, Buf, OWN_DIR, PART};
 use crate::fingerprint;
 use crate::reorg::Sorted;
@@ -50,7 +50,7 @@ pub struct Lane {
 pub struct Done {
     pub name: String,
     pub drive: i64,
-    /// Copied and checked in this run.
+    /// Copied in this run.
     pub copied: u64,
     pub copied_size: u64,
     /// Already there and checked before.
@@ -71,10 +71,12 @@ pub struct Report {
     pub held: Vec<(String, String)>,
     pub drives: Vec<Done>,
     pub cancelled: bool,
+    /// The copies were read back and compared. Without it they still have to be verified.
+    pub verified: bool,
 }
 
 impl Report {
-    /// Every file is on this drive, checked.
+    /// Every file is on this drive.
     pub fn complete(&self, d: &Done) -> bool {
         !self.cancelled
             && self.held.is_empty()
@@ -153,6 +155,7 @@ fn windows_names(v: &Volume) -> bool {
 /// Lists everything in the chosen files and folders. Shortcuts are reported, never followed.
 pub fn plan(
     sources: &[PathBuf],
+    placed: &[(PathBuf, String)],
     sorted: &HashMap<PathBuf, Sorted>,
     strict_names: bool,
     cancel: &AtomicBool,
@@ -204,6 +207,9 @@ pub fn plan(
                 f.rel = x.place(&f.rel);
             }
         }
+    }
+    for (s, rel) in placed {
+        add(&mut p, s, rel, strict_names, cancel, true)?;
     }
     // Names that differ only in capitals land on the same file on most drives.
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -340,6 +346,7 @@ struct Writer {
     stamp: String,
     cancel: Arc<AtomicBool>,
     fault: Option<Arc<Fault>>,
+    verify: bool,
 }
 
 impl Writer {
@@ -380,7 +387,12 @@ impl Writer {
                 let _ = fs::remove_file(&part);
             }
             self.lane.bytes.store(
-                before + if r.is_ok() { f.size * 2 } else { 0 },
+                before
+                    + match (r.is_ok(), self.verify) {
+                        (true, true) => f.size * 2,
+                        (true, false) => f.size,
+                        _ => 0,
+                    },
                 Ordering::Relaxed,
             );
             match r {
@@ -464,10 +476,14 @@ impl Writer {
         file.sync_all()?;
         drop(file);
         self.hit(Stage::Written, &part)?;
-        *self.lane.note.lock().unwrap() = format!("Checking {}", f.rel);
-        let got = fingerprint::file(&part, None, buf, &self.cancel, &mut |n| {
-            self.lane.bytes.fetch_add(n, Ordering::Relaxed);
-        })?;
+        let got = if self.verify {
+            *self.lane.note.lock().unwrap() = format!("Verifying {}", f.rel);
+            fingerprint::file(&part, None, buf, &self.cancel, &mut |n| {
+                self.lane.bytes.fetch_add(n, Ordering::Relaxed);
+            })?
+        } else {
+            want
+        };
         if got != want {
             return Err(Mismatch.into());
         }
@@ -547,6 +563,10 @@ pub struct Backup<'a> {
     pub catalog: &'a Path,
     pub name: String,
     pub sources: Vec<PathBuf>,
+    /// Single files and folders with the exact place each one goes, next to `sources`.
+    pub placed: Vec<(PathBuf, String)>,
+    /// Read every copy back. Without it, that has to be done later before the copies count.
+    pub verify: bool,
     /// Sources to copy in a new layout. The originals stay as they are.
     pub sorted: HashMap<PathBuf, Sorted>,
     pub targets: Vec<Target>,
@@ -609,7 +629,7 @@ pub fn run(b: Backup) -> Result<Report> {
     let mut cat = Catalog::open(b.catalog)?;
     let drives = check_targets(&cat, &b.targets)?;
     for t in &b.targets {
-        for s in &b.sources {
+        for s in b.sources.iter().chain(b.placed.iter().map(|p| &p.0)) {
             if s.starts_with(&t.vol.mount) {
                 bail!(
                     "{} is already on {}. Choose another drive to copy it to.",
@@ -621,7 +641,7 @@ pub fn run(b: Backup) -> Result<Report> {
     }
     *b.progress.now.lock().unwrap() = "Listing the originals".into();
     let strict = b.targets.iter().any(|t| windows_names(&t.vol));
-    let mut plan = plan(&b.sources, &b.sorted, strict, &b.cancel)?;
+    let mut plan = plan(&b.sources, &b.placed, &b.sorted, strict, &b.cancel)?;
     let mut report = Report {
         name: b.name.clone(),
         files: (plan.files.len() + plan.held.len()) as u64,
@@ -636,6 +656,7 @@ pub fn run(b: Backup) -> Result<Report> {
             })
             .collect(),
         cancelled: false,
+        verified: b.verify,
     };
     let files = Arc::new(plan.files);
     let folders = plan.folders;
@@ -680,11 +701,20 @@ pub fn run(b: Backup) -> Result<Report> {
                 v.push(State::Good);
                 continue;
             }
-            let known = cat.read_file(t.drive, &f.rel)?.filter(|r| {
-                r.checked > 0
-                    && r.size == f.size
-                    && same_time(r.mtime, m.modified().map(secs).unwrap_or(0))
-            });
+            let there = m.modified().map(secs).unwrap_or(0);
+            let known = cat
+                .read_file(t.drive, &f.rel)?
+                .filter(|r| r.size == f.size && same_time(r.mtime, there));
+            if !b.verify
+                && known
+                    .as_ref()
+                    .map_or(same_time(f.mtime, there), |r| r.checked == UNREAD)
+            {
+                // The same size and date. Whether it's really the same is for the verify to say.
+                v.push(State::Good);
+                continue;
+            }
+            let known = known.filter(|r| r.checked > 0);
             let on_disk = match known {
                 Some(r) => Ok(r.hash),
                 None => {
@@ -728,11 +758,18 @@ pub fn run(b: Backup) -> Result<Report> {
                 ));
             }
         }
-        b.lanes[ti].total.store(need * 2, Ordering::Relaxed);
+        b.lanes[ti]
+            .total
+            .store(need * if b.verify { 2 } else { 1 }, Ordering::Relaxed);
         state.push(v);
     }
 
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
+    let top = b
+        .sources
+        .first()
+        .or(b.placed.first().map(|p| &p.0))
+        .context("Choose something to back up")?;
     let mut live: Vec<bool> = report.drives.iter().map(|d| d.stopped.is_none()).collect();
     let (out_tx, out_rx): (Vec<_>, Vec<_>) =
         b.targets.iter().map(|_| unbounded::<Copied>()).unzip();
@@ -758,6 +795,7 @@ pub fn run(b: Backup) -> Result<Report> {
                 stamp: stamp.clone(),
                 cancel: b.cancel.clone(),
                 fault: b.fault.clone(),
+                verify: b.verify,
             };
             for f in &folders {
                 let _ = fs::create_dir_all(t.vol.mount.join(f));
@@ -841,7 +879,7 @@ pub fn run(b: Backup) -> Result<Report> {
                         if b.cancel.load(Ordering::Relaxed) {
                             break;
                         }
-                        if fs::symlink_metadata(b.sources.first().unwrap()).is_err() {
+                        if fs::symlink_metadata(top).is_err() {
                             bail!("The drive with the originals was unplugged. Finished copies are kept; start the backup again to carry on.");
                         }
                         source_problems.push((f.rel.clone(), format!("{e:#}")));
@@ -871,6 +909,11 @@ pub fn run(b: Backup) -> Result<Report> {
         }
         collect(&b, &files, &out_rx, &mut cat, &mut report, &mut again)?;
         for (t, i) in again {
+            // This disk gave back something else than what was written to it, twice.
+            let id = b.targets[t].drive;
+            let mut v = cat.problems_of(id, "check")?;
+            v.push((files[i].rel.clone(), Mismatch.to_string()));
+            cat.set_problems(id, "check", &v)?;
             report.drives[t].problems.push((
                 files[i].rel.clone(),
                 format!(
@@ -894,6 +937,10 @@ pub fn run(b: Backup) -> Result<Report> {
         }
         *b.lanes[ti].note.lock().unwrap() = "Updating the index".into();
         let r = write_records(&mut cat, t, &b.name, &files, &stamp)
+            .and_then(|_| match report.drives[ti].copied {
+                0 => Ok(()),
+                _ => crate::mhl::after_backup(&cat, t, &files, &stamp),
+            })
             .and_then(|_| rescan(&mut cat, t.drive, &t.vol))
             .and_then(|_| write_contents(&cat, t));
         if let Err(e) = r {
@@ -1008,7 +1055,7 @@ fn collect(
                 Ok(h) => {
                     report.drives[ti].copied += 1;
                     report.drives[ti].copied_size += f.size;
-                    rows.push(read(f, h, now()));
+                    rows.push(read(f, h, if b.verify { now() } else { UNREAD }));
                 }
                 Err(_) if c.retry && !again.contains(&(ti, c.file)) => again.push((ti, c.file)),
                 Err(e) => report.drives[ti].problems.push((f.rel.clone(), e)),
@@ -1029,7 +1076,7 @@ fn write_records(
 ) -> Result<()> {
     let mut list = String::new();
     for f in files {
-        if let Some(r) = cat.read_file(t.drive, &f.rel)?.filter(|r| r.checked > 0) {
+        if let Some(r) = cat.read_file(t.drive, &f.rel)?.filter(|r| r.checked != 0) {
             list += &format!("{}  {}\n", disk::hex(&r.hash), f.rel);
         }
     }

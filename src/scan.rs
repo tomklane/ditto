@@ -338,6 +338,7 @@ impl Walker<'_> {
             t.files += sub.files;
             t.newest = t.newest.max(n.mtime);
             match sub.sig {
+                Some(_) if name == crate::mhl::FOLDER => {}
                 Some(s) => parts.push((name, DIR, sub.size, s)),
                 None => t.incomplete = true,
             }
