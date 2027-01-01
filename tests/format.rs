@@ -643,6 +643,21 @@ fn a_real_disk_is_formatted_named_and_used() {
         let h = ditto::health::as_admin(exe, &t.dir.path().join("h"), &v.mount).unwrap();
         assert!(!h.good(), "{h:?}");
     }
+    // A person can have it repaired, and the file on it is still whole.
+    let h = if cfg!(windows) {
+        let exe = Path::new(env!("CARGO_BIN_EXE_ditto"));
+        ditto::health::ask_admin(exe, &t.dir.path().join("h"), &v.mount, true).unwrap()
+    } else {
+        ditto::health::repair_now(&v.mount).unwrap()
+    };
+    eprintln!("after the repair: {h:#?}");
+    let v = v_now(&i, &v);
+    for e in walkdir::WalkDir::new(&v.mount) {
+        let e = e.unwrap();
+        eprintln!("{} {}", e.path().display(), e.metadata().unwrap().len());
+    }
+    assert!(h.good() && h.files == Some(true), "{h:?}");
+    assert_eq!(fs::read(v.mount.join("a.bin")).unwrap(), big(7, 2_000_000));
     if cfg!(target_os = "macos") {
         let v = i
             .disk()

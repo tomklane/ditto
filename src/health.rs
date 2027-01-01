@@ -289,10 +289,32 @@ pub fn check(vol: &Volume) -> Result<Health> {
 #[derive(Serialize, Deserialize)]
 struct Job {
     mount: PathBuf,
+    #[serde(default)]
+    repair: bool,
+}
+
+/// Lets the system repair the list of files, and checks it again. This changes the drive: a
+/// damaged file can end up shorter or gone. Only ever started by a person.
+pub fn repair(vol: &Volume) -> Result<Health> {
+    if vol.id.starts_with("folder:") || vol.system {
+        bail!("Only a drive can be repaired here");
+    }
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()?;
+        let dir = crate::util::data_dir().join("health");
+        ask_admin(&exe, &dir, &vol.mount, true)
+    }
+    #[cfg(not(windows))]
+    repair_now(&vol.mount)
 }
 
 /// Starts `exe`, which is DITTO, with administrator rights, and waits for its answer.
 pub fn as_admin(exe: &Path, dir: &Path, mount: &Path) -> Result<Health> {
+    ask_admin(exe, dir, mount, false)
+}
+
+pub fn ask_admin(exe: &Path, dir: &Path, mount: &Path, repair: bool) -> Result<Health> {
     let job = dir.join(format!("{}.json", disk::new_id()));
     let answer = job.with_extension("answer");
     let r = (|| -> Result<Health> {
@@ -300,11 +322,12 @@ pub fn as_admin(exe: &Path, dir: &Path, mount: &Path) -> Result<Health> {
             &job,
             &serde_json::to_vec(&Job {
                 mount: mount.into(),
+                repair,
             })?,
         )?;
         crate::format::elevate(exe, "--drive-health", &job).map_err(|e| {
             if format!("{e:#}").contains("cancel") {
-                anyhow::anyhow!("Permission wasn't given, so nothing was checked")
+                anyhow::anyhow!("Permission wasn't given, so nothing was done")
             } else {
                 e
             }
@@ -321,7 +344,12 @@ pub fn as_admin(exe: &Path, dir: &Path, mount: &Path) -> Result<Health> {
 /// What the copy of DITTO with administrator rights does.
 pub fn helper(job: &Path) -> Result<()> {
     let j: Job = serde_json::from_slice(&std::fs::read(job)?)?;
-    let r = check_now(&j.mount).map_err(|e| format!("{e:#}"));
+    let r = if j.repair {
+        repair_now(&j.mount)
+    } else {
+        check_now(&j.mount)
+    }
+    .map_err(|e| format!("{e:#}"));
     disk::write_small(&job.with_extension("answer"), &serde_json::to_vec(&r)?)
 }
 
@@ -372,6 +400,83 @@ fn look_inside(mount: &Path, h: &mut Health) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The repair itself, with the rights this process has.
+pub fn repair_now(mount: &Path) -> Result<Health> {
+    let said = mend(mount)?;
+    let mut h = check_now(mount)?;
+    h.details = format!("The repair:\n{said}\n\nThe check after it:\n{}", h.details);
+    Ok(h)
+}
+
+#[cfg(windows)]
+fn mend(mount: &Path) -> Result<String> {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let l = letter(mount).context("This drive has no letter")?;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    // /x closes the drive first, so nothing is writing to it meanwhile.
+    let mut c = Command::new(format!(r"{root}\System32\chkdsk.exe"))
+        .arg(format!("{l}:"))
+        .args(["/f", "/x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .context("Can't start Windows' repair")?;
+    // It may ask whether to keep what it finds as files. Yes: nothing is thrown away.
+    if let Some(mut i) = c.stdin.take() {
+        let _ = i.write_all(b"Y\r\n");
+    }
+    let o = c.wait_with_output()?;
+    let t = tidy(&String::from_utf8_lossy(&o.stdout));
+    // 0: nothing to do. 1: repaired. 2: cleaned up.
+    match o.status.code() {
+        Some(0..=2) => Ok(t),
+        _ => bail!("Windows couldn't repair it. It said:\n{t}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mend(mount: &Path) -> Result<String> {
+    let info = crate::format::info(&mount.to_string_lossy())?;
+    let at = info["DeviceIdentifier"]
+        .as_str()
+        .context("The drive isn't there any more")?;
+    let o = std::process::Command::new("/usr/sbin/diskutil")
+        .args(["repairVolume", at])
+        .output()
+        .context("Can't start macOS' repair")?;
+    let _ = std::process::Command::new("/usr/sbin/diskutil")
+        .args(["mount", at])
+        .output();
+    let t = tidy(&format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    ));
+    if !o.status.success() {
+        bail!("macOS couldn't repair it. It said:\n{t}");
+    }
+    Ok(t)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn mend(_: &Path) -> Result<String> {
+    bail!("This computer can't do that")
+}
+
+/// Pieces that a repair found and that belong to no file any more. Windows keeps them in
+/// `FOUND.000` and so on.
+pub fn is_piece(path: &str) -> bool {
+    let top = path.split('/').next().unwrap_or_default();
+    let n = top.len();
+    n == 9
+        && top[..6].eq_ignore_ascii_case("FOUND.")
+        && top[6..].bytes().all(|b| b.is_ascii_digit())
 }
 
 /// What a drive counts about itself. Nothing is nothing: many cases pass none of it on.
@@ -548,6 +653,16 @@ mod tests {
         assert!(h.why().contains("Empty that"));
         // A folder isn't a drive, so its size says nothing.
         assert_eq!(hidden(&crate::volumes::folder(d.path()), 0, 0, 0), None);
+    }
+
+    #[test]
+    fn pieces_of_a_repair() {
+        for p in ["FOUND.000", "FOUND.000/FILE0000.CHK", "found.012/a"] {
+            assert!(is_piece(p), "{p}");
+        }
+        for p in ["FOUND.00", "FOUND.mov", "a/FOUND.000", "Founder00", "ééééé"] {
+            assert!(!is_piece(p), "{p}");
+        }
     }
 
     #[test]
