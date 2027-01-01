@@ -25,12 +25,14 @@ pub enum Status {
     /// There are files nobody has read yet that could be copies.
     Unread,
     Nothing,
+    /// Known by name only, from an imported list.
+    Listed,
     Empty,
 }
 
 impl Status {
     /// In the order they're shown as filters.
-    pub const ALL: [Status; 7] = [
+    pub const ALL: [Status; 8] = [
         Status::Both,
         Status::Partly,
         Status::Archive,
@@ -38,6 +40,7 @@ impl Status {
         Status::Waiting,
         Status::Unread,
         Status::Nothing,
+        Status::Listed,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +52,7 @@ impl Status {
             Status::Waiting => "Waiting to be verified",
             Status::Unread => "Not verified",
             Status::Nothing => "Not backed up",
+            Status::Listed => "Not scanned yet",
             Status::Empty => "Empty",
         }
     }
@@ -68,6 +72,9 @@ impl Status {
                 "There may be copies, but nobody has read them yet. Verify the drives to find out."
             }
             Status::Nothing => "No backup yet.",
+            Status::Listed => {
+                "Only known from the list you imported. Plug in its drive and index it to see more."
+            }
             Status::Empty => "There are no files in it.",
         }
     }

@@ -150,7 +150,7 @@ fn one_disk_at_a_time_and_every_file_survives() {
     ] {
         assert!(now.contains_key(f), "{f} in {:#?}", now.keys());
     }
-    // Disk B wasn't touched, and the project still has two checked copies.
+    // Disk B wasn't touched, and the project still has two verified copies.
     assert_eq!(footage(&b.join(P)), was);
     assert_eq!(
         reorg::blocked(&t.cat(), t.id("Backup19 B"), P).unwrap(),
@@ -204,13 +204,13 @@ fn it_needs_two_checked_copies_and_a_matching_index() {
     refused(&t, "Backup19 A", "changed since the drive was scanned");
     // Scanned, but only on one drive.
     t.scan("Backup19 A");
-    refused(&t, "Backup19 A", "two checked copies");
+    refused(&t, "Backup19 A", "two verified copies");
     fs::remove_file(&extra).unwrap();
     t.scan("Backup19 A");
     // The copy on B is gone.
     fs::remove_file(t.drive("Backup19 B").join(P).join("Audio/mix.wav")).unwrap();
     t.scan("Backup19 B");
-    refused(&t, "Backup19 A", "Only 1 checked copy");
+    refused(&t, "Backup19 A", "Only 1 verified copy");
     // The wrong disk.
     ditto::disk::write_label(
         &t.drive("Backup19 A"),
@@ -257,7 +257,7 @@ fn damage_shows_up_in_the_recheck_and_blocks_the_second_disk() {
     assert_eq!(r.damaged, ["2024-03_harbor_lights/03_audio/Audio/mix.wav"]);
     // B now holds the only good copy, so it stays as it is.
     let e = format!("{:#}", apply(&t, &p, "Backup19 B").unwrap_err());
-    assert!(e.contains("Only 1 checked copy, on Backup19 B"), "{e}");
+    assert!(e.contains("Only 1 verified copy, on Backup19 B"), "{e}");
 }
 
 #[test]

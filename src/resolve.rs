@@ -114,7 +114,7 @@ fn run(
             v["project"].as_str().unwrap_or("A project")
         ),
         Some("library") => bail!(
-            "Resolve now has the library \"{}\" open. Press Add Resolve projects again to see its projects",
+            "Resolve now has the library \"{}\" open. Press Refresh to see its projects",
             v["library"].as_str().unwrap_or_default()
         ),
                 Some("other") => bail!(

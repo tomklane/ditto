@@ -103,7 +103,7 @@ pub fn refused(catalog: &Path, source: &Path, around: &Around) -> Result<Option<
     if let Some(d) = cat.drives()?.into_iter().find(|d| Some(d.id) == on) {
         if d.role == Role::Backup {
             return Ok(Some(format!(
-                "{} is a backup drive. Use Reorganize in Projects there, or Sort the copy in a new backup",
+                "{} is a backup drive. Choose the project under \"A project on your backup drives\", or use Sort the copy in a new backup",
                 d.name
             )));
         }

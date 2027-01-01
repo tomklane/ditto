@@ -151,7 +151,7 @@ fn tools() -> Value {
         tool(
             "list_projects",
             "List projects",
-            "Projects with the drives that hold them, their size, and how many checked copies \
+            "Projects with the drives that hold them, their size, and how many verified copies \
              exist.",
             json!({"filter": text("Only projects whose name contains this"), "limit": limit}),
             &[],

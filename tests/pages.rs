@@ -259,7 +259,7 @@ fn only_archived_files_go() {
 fn one_backup_or_a_backup_drive_is_refused() {
     let (t, p) = start();
     back_up(&t, &p, &[A], true);
-    stays(&t, &p, "Only 1 checked copy");
+    stays(&t, &p, "Only 1 verified copy");
     back_up(&t, &p, &[B], true);
     let on = t.drive(A).join("Lantern S1");
     for m in [t.mounted(), alone(&t)] {

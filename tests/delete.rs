@@ -204,7 +204,7 @@ fn anything_not_safely_backed_up_is_refused() {
     // A backup drive stops counting.
     let b = t.id("Backup19 B");
     t.cat().set_role(b, Role::Finals).unwrap();
-    refused(&t, &src, &all, "Only 1 checked copy, on Backup19 A");
+    refused(&t, &src, &all, "Only 1 verified copy, on Backup19 A");
     t.cat().set_role(b, Role::Backup).unwrap();
 
     // The label on the disk isn't the one it should be.
@@ -230,7 +230,7 @@ fn a_missing_or_shorter_backup_is_noticed() {
     refused(&t, &src, &t.mounted(), "Scan that drive again");
     // After a scan the index knows, too.
     t.scan("Backup19 A");
-    refused(&t, &src, &t.mounted(), "No checked copy");
+    refused(&t, &src, &t.mounted(), "No verified copy");
 }
 
 #[test]
@@ -262,7 +262,7 @@ fn a_backup_can_only_go_when_two_others_stay() {
         &t,
         &on_a,
         &t.mounted(),
-        "Only 1 checked copy, on Backup19 B",
+        "Only 1 verified copy, on Backup19 B",
     );
     let on_b = t.drive("Backup19 B").join(P);
     for v in review(&t, &[&on_a, &on_b], &t.mounted()) {
@@ -289,7 +289,7 @@ fn refused_while_held(t: &T, item: &Path) {
     assert!(
         v[0].locked[0]
             .1
-            .contains("Only 1 checked copy, on Backup20 A"),
+            .contains("Only 1 verified copy, on Backup20 A"),
         "{:?}",
         v[0].locked
     );
@@ -311,7 +311,12 @@ fn the_same_file_twice_on_one_drive_counts_once() {
     // But two copies on A alone never add up to two.
     fs::remove_dir_all(t.drive("Backup19 B").join(P)).unwrap();
     t.scan("Backup19 B");
-    refused(&t, &src, &t.mounted(), "Only 1 checked copy, on Backup19 A");
+    refused(
+        &t,
+        &src,
+        &t.mounted(),
+        "Only 1 verified copy, on Backup19 A",
+    );
 }
 
 #[test]
@@ -362,7 +367,7 @@ fn erasing_stops_if_the_copies_no_longer_count() {
     let all = t.mounted();
     hold(&t, &[&src], &all).unwrap();
     t.cat().set_role(t.id("Backup19 B"), Role::Work).unwrap();
-    assert!(format!("{:#}", erase(&t, &all).unwrap_err()).contains("Only 1 checked copy"));
+    assert!(format!("{:#}", erase(&t, &all).unwrap_err()).contains("Only 1 verified copy"));
     assert_eq!(t.cat().holds().unwrap().len(), 1);
 }
 
@@ -445,7 +450,7 @@ fn erasing_counts_only_copies_that_are_really_there() {
     // The copy on A disappears without DITTO being told.
     fs::remove_dir_all(t.drive("Backup19 A").join(P)).unwrap();
     let e = format!("{:#}", erase(&t, &all).unwrap_err());
-    assert!(e.contains("Only 1 checked copy, on Backup19 B"), "{e}");
+    assert!(e.contains("Only 1 verified copy, on Backup19 B"), "{e}");
     assert_eq!(t.cat().holds().unwrap().len(), 1);
 }
 

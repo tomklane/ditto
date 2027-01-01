@@ -1044,7 +1044,7 @@ impl App {
                 } else {
                     (
                         format!(
-                            "{name}: {}, and all {} checked",
+                            "{name}: {}, and all {} verified",
                             if kind == Kind::Undo {
                                 "back as it was"
                             } else {

@@ -2,9 +2,9 @@
 
 **D**rive **I**ndex, **T**ransfer, **T**racking and **O**rganizer.
 
-DITTO keeps an index of your project archive drives, so you can see and search everything on them without plugging them in. It also copies projects to two drives at once, checks every copy, and only lets you delete what's safely backed up. It runs on Mac and Windows.
+DITTO keeps an index of your project archive drives, so you can see and search everything on them without plugging them in. It also copies projects to two drives at once, verifies every copy, and only deletes what's safely backed up. It runs on Mac and Windows.
 
-![The Drives screen](docs/drives.png)
+![The Index](docs/index.png)
 
 **Try it on test files first.** DITTO is new, and backing up, deleting and reorganizing change files on your drives. Its rules are tested on Mac and Windows with every change, but not yet on many real drives.
 
@@ -21,58 +21,67 @@ The warnings appear because the app isn't signed with a paid Apple or Microsoft 
 
 ## Using it
 
-1. **Plug in a drive and press Index.** Name it the way it's labelled. If it's one of a pair, end the name with A or B, such as `Backup07 A` and `Backup07 B`.
-2. **Browse or search** at any time, with the drive unplugged.
-3. **Press Fingerprint** when you have time. DITTO reads every file in full and records a checksum. A full 3 TB disk takes about 5 to 6 hours. You can stop and carry on later.
+DITTO has four pages. You can drop files and folders on any of them, select several rows with Ctrl or Shift (Cmd on a Mac), and right-click for options.
 
-### Backing up
+### Backup
 
-![The Back up screen](docs/backup.png)
+![The Backup page](docs/backup.png)
 
-1. **Label each backup disk once.** DITTO writes a small file on it, so it always knows which disk is which.
-2. **Choose a project and two drives.** Each original is read once and written to both.
-3. **Every copy is read back from the disk itself** and compared with the original. Only then does it get its real name.
+Plug in two drives and they appear as drive A and drive B. A drive that DITTO hasn't seen needs a name once, so it can always be told apart.
 
-Nothing on a backup drive is written over. If a file there is different, the earlier one moves to `_older_versions`. If a drive fills up or is unplugged, the other one carries on, and the next backup picks up where it stopped.
+- **Back up to both.** Each original is read once and written to both drives, and its hash is made on the way.
+- **Verify now or later.** Now reads every copy back from the drive and compares it, which takes about as long as the copying. Later skips that, so you can get back to work. Press **Verify now** on the drive when it suits you; the originals aren't needed for it. Nothing counts as backed up until then.
+- **Quick compare** tells you whether two archive drives hold the same files, by name, size and date, in seconds to minutes. It offers to copy what's missing. It can't see damage.
+- **Full verify** reads every file on both drives and matches the hashes, which finds damage too. A 3 TB drive takes about 5 to 6 hours. You can stop and carry on later.
+- **Sort the copy** puts a backup in the standard folders while it's copied. The original stays as it is.
 
-**Sort** tidies a messy folder where it is, such as a download, before you back it up. Files are only moved on the same drive, never renamed or deleted, and **Undo** puts them back. It doesn't run on backup drives, whole drives or system folders.
+Nothing on a backup drive is written over. If a file there is different, the earlier one moves to `_older_versions`. If a drive fills up or is unplugged, the other one carries on. A project that was backed up before in other folders gets only its new files.
 
-**Sort the copy** puts a backup in the standard folders while it's copied. The original stays exactly as it is, so this works even when you only have one copy.
+**MHL.** Every backup leaves an [ASC MHL](https://github.com/ascmitc/mhl) in each project, made from the same hashes. If footage arrives with an MHL, in that format or the older one, **Check MHL** compares the files with it before you back them up.
 
-**Add Resolve projects** lists the projects in the library that's open in DaVinci Resolve Studio 21.1 or later, so you can choose which to back up. Each one is saved as a `.drp` file, with its stills and LUTs but without footage. It goes in `resolve_projects` on the backup drive, or in `05_resolve` inside the project's own folder if you choose one. In Resolve, set **Preferences > System > General > External scripting using** to **Local**.
+### Index
 
-### Deleting
+Every project on every drive, in one list. Search finds files on drives that aren't plugged in.
 
-Something can only be deleted when all of this is true for every file in it:
+| Status | Meaning |
+|---|---|
+| Working + archived | Two verified backups, and still on a working drive |
+| Partly archived | Some of it has two verified backups |
+| Archive only | Two verified backups, and nowhere else |
+| 1 copy only | One verified backup |
+| Waiting to be verified | Copied, but not read back yet |
+| Not verified | There may be copies, but nobody has read them yet |
+| Not backed up | No backup |
+| Not scanned yet | Only known from an imported list |
 
-- Two checked copies exist on two different physical backup drives.
-- Both disks have a DITTO label, and both copies were checked within the last year.
-- At least one of those drives is plugged in, and the copy is there.
+Click something to see every copy of it, when each was verified, and whether its drive is online. When you find an old drive, press **Index** next to it and the list shows what on it is backed up.
 
-It happens in two steps, and you start both. **Move to Ready to delete** only moves things to a folder on the same drive, and you can put them back. **Erase** first reads every original and a backup copy of it from start to end. If one file is wrong, nothing is erased. DITTO never deletes or empties anything by itself.
+**Delete what's archived** clears a working drive. Only files with two verified copies on two different labelled backup drives go, and everything else stays, each with its reason. The backup drives don't have to be plugged in. A check older than a year doesn't count, and neither does a drive that has shown errors. DITTO makes sure each file's size and date haven't changed since the backup, or reads it again in full if you ask.
 
-DITTO can't stop files being deleted in Finder or File Explorer. It reports them as missing at the next scan.
+**Compare and delete** is for a folder that's on two backup drives but was never verified. With both plugged in, DITTO compares names, sizes and dates, copies what's missing, and compares again. If everything is there, you can delete the folder. This can't see a backup that's damaged on the inside.
 
-### Reorganizing an older project
+Deleting can't be undone. DITTO never deletes anything by itself.
 
-This changes the folders on a backup drive itself, and needs two checked copies first. If you have only one copy, use **Sort the copy** in a new backup instead.
+### Reorganize
 
-Press **Reorganize** next to a project. DITTO suggests a standard folder for each part, you change what you like, and one drive is moved at a time. The second drive can't start until the first has been read again in full. File names never change, and **Undo** puts everything back.
+![The Reorganize page](docs/reorganize.png)
+
+Shows what a project looks like now and what it will look like. Drag things to another folder, click a folder's name to change it, or add a folder. File names never change, and you can undo it.
+
+- **One folder** on a working drive, such as a messy download, is sorted where it is. It doesn't need a backup first.
+- **A project on your backup drives** needs two verified copies first. One drive is done and read again in full before the other one starts.
+
+New files go in `00_downloads` until you sort them. Raw stringouts and turnovers go in `01_cam_orig/stringouts`.
+
+### Resolve
+
+Lists the projects in the library that's open in DaVinci Resolve Studio 21.1 or later. Link each one to its project folder. **Archive project** saves the `.drp` file with its stills and LUTs in `05_resolve`, then backs up the whole folder to both drives. **Check where its footage is** finds files the project uses from outside that folder.
+
+In Resolve, set **Preferences > System > General > External scripting using** to **Local**.
 
 ### Asking Claude
 
 In **Settings**, press **Add DITTO to Claude** to let the Claude desktop app search the index and explain why something is locked. It can suggest a list for a backup or a delete. It can't copy, move or delete anything.
-
-### What the labels mean
-
-| Label | Meaning |
-|---|---|
-| Not scanned | Known by name only, from an imported list |
-| Not checked | Indexed, but not fingerprinted |
-| Not backed up | Not on any backup drive |
-| 1 copy | On one backup drive |
-| 2 copies | The same files on two backup drives, even if the folders are arranged differently |
-| Contents differ | The same folder name is on several drives, but the files inside aren't the same |
 
 ### Good to know
 
@@ -84,7 +93,7 @@ In **Settings**, press **Add DITTO to Claude** to let the Claude desktop app sea
 
 ### What DITTO puts on a drive
 
-Indexing writes nothing. A backup drive you've labelled has a folder called `_ditto`, with its label, a list of its contents, and a checksum list for each backup. You can check those lists without DITTO: `xxhsum -c` reads them. Things waiting to be erased are in `_ditto_ready_to_delete`.
+Indexing writes nothing. A backup drive you've labelled has a folder called `_ditto`, with its label, a list of its contents, and a checksum list for each backup. You can check those lists without DITTO: `xxhsum -c` reads them. Each project that was backed up also gets an `ascmhl` folder.
 
 ## Your index is private
 

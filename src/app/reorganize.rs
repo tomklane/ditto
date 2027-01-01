@@ -475,7 +475,11 @@ impl App {
                             .color(DIM),
                     );
                 }
-                if some && ui.small_button("Put here").clicked() {
+                let put = egui::Button::new("Put here")
+                    .small()
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::new(1.0, ACCENT));
+                if some && ui.add(put).clicked() {
                     let mut v: Picked = self.work.picked.iter().copied().collect();
                     v.sort();
                     *act = Some(Act::Put(v, key.to_string()));

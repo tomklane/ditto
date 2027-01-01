@@ -991,12 +991,12 @@ pub fn blocked(cat: &Catalog, drive: i64, project: &str) -> Result<Option<String
             continue;
         }
         let why = match &e.hash {
-            None => Err("it hasn't been checked on this drive".to_string()),
+            None => Err("it hasn't been verified on this drive".to_string()),
             Some(h) => j.copies(e.kind, e.size, h)?.map(|_| ()),
         };
         if let Err(w) = why {
             return Ok(Some(format!(
-                "Every file needs two checked copies first. {p}: {w}"
+                "Every file needs two verified copies first. {p}: {w}"
             )));
         }
     }

@@ -32,7 +32,7 @@ pub fn within(path: &str, item: &str) -> bool {
             && path.as_bytes()[item.len()] == b'/')
 }
 
-/// A checked copy of a file on a backup drive.
+/// A verified copy of a file on a backup drive.
 #[derive(Clone, Debug)]
 pub struct Copy {
     pub drive: i64,
@@ -142,7 +142,7 @@ impl<'a> Judge<'a> {
         None
     }
 
-    /// The checked copies that will be left, or the reason it's locked.
+    /// The verified copies that will be left, or the reason it's locked.
     pub fn copies(&self, kind: u8, size: u64, hash: &Hash) -> Result<Result<Vec<Copy>, String>> {
         let mut good: Vec<Copy> = Vec::new();
         let mut why: Vec<(i64, String)> = Vec::new();
@@ -171,10 +171,10 @@ impl<'a> Judge<'a> {
             } else if e.checked == crate::catalog::UNREAD {
                 Some(format!("the copy on {} is waiting to be verified", d.name))
             } else if e.checked <= 0 {
-                Some(format!("the copy on {} hasn't been checked", d.name))
+                Some(format!("the copy on {} hasn't been verified", d.name))
             } else if self.now - e.checked > MAX_AGE {
                 Some(format!(
-                    "the copy on {} was last checked on {}, over a year ago",
+                    "the copy on {} was last verified on {}, over a year ago",
                     d.name,
                     crate::util::date(e.checked)
                 ))
@@ -220,8 +220,8 @@ impl<'a> Judge<'a> {
         names.dedup();
         let mut t = match names.len() {
             0 if why.is_empty() => "Not backed up".to_string(),
-            0 => "No checked copy".to_string(),
-            1 => format!("Only 1 checked copy, on {}", names[0]),
+            0 => "No verified copy".to_string(),
+            1 => format!("Only 1 verified copy, on {}", names[0]),
             _ => format!("{} are on the same physical disk", names.join(" and ")),
         };
         for (_, w) in &why {

@@ -661,7 +661,7 @@ impl App {
                     } else {
                         (
                             format!(
-                                "{name}: all {} checked{}",
+                                "{name}: all {} verified{}",
                                 plural(files, "file", "files"),
                                 if counts {
                                     ""
@@ -1122,7 +1122,11 @@ impl App {
                         if ui
                             .add_enabled(
                                 idle,
-                                egui::Button::new(if half { "Carry on checking" } else { "Check" }),
+                                egui::Button::new(if half {
+                                    "Carry on verifying"
+                                } else {
+                                    "Full verify"
+                                }),
                             )
                             .on_hover_text(format!(
                                 "Reads every file again and compares it with its fingerprint, to \
@@ -1152,7 +1156,7 @@ impl App {
                     if !labelled && d.is_scanned() && d.hashed < d.size {
                         let left = d.size - d.hashed;
                         if ui
-                            .add_enabled(idle, egui::Button::new("Fingerprint"))
+                            .add_enabled(idle, egui::Button::new("Hash every file"))
                             .on_hover_text(format!(
                                 "Reads all {} to record exactly what each file contains. A \
                                  spinning disk needs roughly {} for this. You can stop and carry \
@@ -1200,9 +1204,9 @@ impl App {
                 if !d.label_id.is_empty() && d.size > 0 {
                     let f = d.checked as f64 / d.size as f64;
                     parts.push(if f >= 1.0 {
-                        ("all checked".into(), GOOD)
+                        ("all verified".into(), GOOD)
                     } else {
-                        (format!("{:.0}% checked", (f * 100.0).min(99.0)), DIM)
+                        (format!("{:.0}% verified", (f * 100.0).min(99.0)), DIM)
                     });
                 }
                 parts.push(match d.fingerprinted() {
@@ -1421,7 +1425,7 @@ impl App {
                         Some(1) => ("1 copy".into(), theme::TEXT),
                         Some(n) => (format!("{n} copies"), GOOD),
                         None if e.size == 0 => (String::new(), DIM),
-                        None => ("Not checked".into(), DIM),
+                        None => ("Not verified".into(), DIM),
                     };
                     ui.set_max_width(ui.available_width() - 10.0);
                     right(ui, &t, c)
@@ -1497,11 +1501,11 @@ impl App {
                         );
                         row("Drive", d.name.clone());
                         if e.checked > 0 {
-                            row("Last checked", date_time(e.checked));
+                            row("Last verified", date_time(e.checked));
                         }
                         if let Some(h) = e.hash.filter(|_| e.size > 0) {
                             let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
-                            row("Fingerprint", format!("{}…", &hex[..12]));
+                            row("Hash", format!("{}…", &hex[..12]));
                         }
                     });
                 if e.incomplete {

@@ -17,7 +17,7 @@ pub(super) fn color(s: Status) -> Color32 {
         Status::Archive => ACCENT,
         Status::One => WARN,
         Status::Waiting => Color32::from_rgb(214, 205, 130),
-        Status::Unread | Status::Empty => DIM,
+        Status::Unread | Status::Empty | Status::Listed => DIM,
         Status::Nothing => BAD,
     }
 }
@@ -724,6 +724,9 @@ impl App {
                     }
                 }
             }
+            for (i, (drive, on, name)) in self.hits.1.iter().enumerate() {
+                out.push(listed(-1 - i as i64, *drive, name, on.clone(), None));
+            }
         } else if let Some(all) = &self.projects {
             for (i, p) in all.iter().enumerate() {
                 let main = p
@@ -736,7 +739,17 @@ impl App {
                             x.entry.as_ref().map_or(0, |e| e.size),
                         )
                     });
-                let Some(x) = main else { continue };
+                let Some(x) = main else {
+                    let names: Vec<&str> = p.places.iter().map(|x| x.drive_name.as_str()).collect();
+                    out.push(listed(
+                        -1 - i as i64,
+                        p.places.first().map_or(0, |x| x.drive),
+                        &p.title,
+                        standing::short(&names),
+                        Some(i),
+                    ));
+                    continue;
+                };
                 let e = x.entry.clone().unwrap();
                 let t = st.get(e.id);
                 let names: Vec<&str> = {
@@ -751,7 +764,7 @@ impl App {
                 out.push(Line {
                     path: e.name.clone(),
                     depth: 0,
-                    status: t.status(),
+                    status: project_status(p, t.status()),
                     place: standing::short(&names),
                     drive: x.drive,
                     project: Some(i),
@@ -815,6 +828,9 @@ impl App {
 
     /// Where a row is right now, if its drive is plugged in.
     fn path_of(&self, l: &Line) -> Option<PathBuf> {
+        if l.status == Status::Listed {
+            return None;
+        }
         self.plugged()
             .into_iter()
             .find(|(d, _)| *d == l.drive)
@@ -935,9 +951,10 @@ impl App {
                     .iter()
                     .filter_map(|x| Some((x.role != Role::Backup, x.entry.as_ref()?)))
                     .max_by_key(|x| (x.0, x.1.size));
-                if let Some((_, e)) = main {
-                    *n.entry(self.index.standing.get(e.id).status()).or_default() += 1;
-                }
+                let s = main.map_or(Status::Listed, |(_, e)| {
+                    project_status(p, self.index.standing.get(e.id).status())
+                });
+                *n.entry(s).or_default() += 1;
             }
             if chip(
                 ui,
@@ -953,7 +970,7 @@ impl App {
             for s in Status::ALL {
                 let k = n.get(&s).copied().unwrap_or(0);
                 // The two in between only show up when there is something in them.
-                if k == 0 && matches!(s, Status::Waiting | Status::Unread) {
+                if k == 0 && matches!(s, Status::Waiting | Status::Unread | Status::Listed) {
                     continue;
                 }
                 let on = self.index.filter == Some(s);
@@ -1102,7 +1119,10 @@ impl App {
                     row.set_selected(self.index.picked.contains(&l.entry.id));
                     row.col(|ui| {
                         ui.add_space(4.0 + l.depth as f32 * 20.0);
-                        if l.entry.kind == DIR && self.query.trim().is_empty() {
+                        if l.entry.kind == DIR
+                            && l.status != Status::Listed
+                            && self.query.trim().is_empty()
+                        {
                             let open = self.index.open.contains(&l.entry.id);
                             let (r, resp) =
                                 ui.allocate_exact_size(egui::vec2(20.0, TALL), Sense::click());
@@ -1128,7 +1148,11 @@ impl App {
                     row.col(|ui| {
                         ui.add(egui::Label::new(RichText::new(&l.place).color(DIM)).truncate());
                     });
-                    row.col(|ui| right(ui, &size(l.entry.size), theme::TEXT));
+                    row.col(|ui| {
+                        if l.status != Status::Listed {
+                            right(ui, &size(l.entry.size), theme::TEXT)
+                        }
+                    });
                     let r = row.response();
                     if r.clicked() {
                         click = Some((i, false));
@@ -1161,7 +1185,8 @@ impl App {
                             .button(format!("Browse {}", self.drive_name(l.drive)))
                             .clicked()
                         {
-                            todo.push(Todo::Open(l.drive, l.entry.parent, Some(l.entry.id)));
+                            let at = (l.status != Status::Listed).then_some(l.entry.id);
+                            todo.push(Todo::Open(l.drive, l.entry.parent, at));
                             ui.close();
                         }
                         ui.separator();
@@ -1211,14 +1236,16 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add(egui::Label::new(strong(&l.entry.name).size(18.0)).wrap());
-                ui.label(
-                    RichText::new(format!(
-                        "{}, {}",
-                        size(l.entry.size),
-                        plural(l.entry.files, "file", "files")
-                    ))
-                    .color(DIM),
-                );
+                if l.status != Status::Listed {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}, {}",
+                            size(l.entry.size),
+                            plural(l.entry.files, "file", "files")
+                        ))
+                        .color(DIM),
+                    );
+                }
                 ui.add_space(6.0);
                 egui::Frame::new()
                     .fill(color(l.status).gamma_multiply(0.22))
@@ -1264,6 +1291,9 @@ impl App {
                                     });
                                     let t = match (backup, *checked) {
                                         (false, _) => "Working drive".to_string(),
+                                        _ if l.status == Status::Listed => {
+                                            "From your list, not scanned yet".to_string()
+                                        }
                                         (_, 0) => "Not verified".to_string(),
                                         (_, c) => format!("Verified {}", date(c)),
                                     };
@@ -2027,6 +2057,48 @@ impl App {
 }
 
 // ----- pieces ---------------------------------------------------------------------------------
+
+/// A drive on the imported list may well hold a copy, even though nobody has scanned it yet.
+fn project_status(p: &Project, s: Status) -> Status {
+    let maybe = p
+        .places
+        .iter()
+        .any(|x| x.entry.is_none() && x.role == Role::Backup);
+    if s == Status::Nothing && maybe {
+        Status::Unread
+    } else {
+        s
+    }
+}
+
+/// A row for something that's only on an imported list.
+fn listed(id: i64, drive: i64, name: &str, place: String, project: Option<usize>) -> Line {
+    Line {
+        entry: Entry {
+            id,
+            drive,
+            parent: None,
+            name: name.into(),
+            kind: DIR,
+            size: 0,
+            mtime: 0,
+            files: 0,
+            seq: None,
+            incomplete: false,
+            sig: None,
+            hash: None,
+            checked: 0,
+            content: None,
+        },
+        drive,
+        path: name.into(),
+        depth: 0,
+        status: Status::Listed,
+        place,
+        project,
+        was: String::new(),
+    }
+}
 
 pub(super) fn danger(ui: &mut Ui, t: &str, on: bool) -> egui::Response {
     let b = egui::Button::new(strong(t).color(theme::BG))

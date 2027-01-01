@@ -288,7 +288,7 @@ fn an_edited_file_never_replaces_the_older_copy() {
         fs::read(stamp.path().join("03_audio/mix.wav")).unwrap(),
         old
     );
-    // The older version still counts as a checked copy.
+    // The older version still counts as a verified copy.
     let cat = t.cat();
     let e = cat
         .tree(t.id("Backup19 A"), "2026-12_acme_harbor/_older_versions")
@@ -428,7 +428,7 @@ fn a_full_check_finds_damage_and_stops_counting_that_copy() {
             .unwrap()
             .map(|v| v.len())
     };
-    assert!(verdict(&t).unwrap_err().contains("Only 1 checked copy"));
+    assert!(verdict(&t).unwrap_err().contains("Only 1 verified copy"));
     // Scanning again doesn't bring the old result back, and the damage stays on the report.
     t.scan("Backup19 B");
     assert!(verdict(&t).is_err());
@@ -509,5 +509,5 @@ fn relabelling_a_disk_clears_the_checks_made_on_it() {
         .copies(e.kind, e.size, &e.hash.unwrap())
         .unwrap()
         .unwrap_err();
-    assert!(why.contains("hasn't been checked"), "{why}");
+    assert!(why.contains("hasn't been verified"), "{why}");
 }

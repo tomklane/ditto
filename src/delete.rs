@@ -50,7 +50,7 @@ pub struct Verdict {
     /// What stops it: (path inside the item, why).
     pub locked: Vec<(String, String)>,
     pub parts: Vec<Part>,
-    /// Drives that keep a checked copy.
+    /// Drives that keep a verified copy.
     pub kept_on: Vec<String>,
     /// The biggest pieces inside a locked folder that are safe by themselves.
     pub safe_inside: Vec<PathBuf>,
