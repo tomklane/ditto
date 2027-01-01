@@ -149,6 +149,11 @@ fn setup_files_on_a_new_disk_need_a_yes() {
     let f = look(&t, &d);
     assert!(f.locked.is_empty() && f.extras.len() == 2, "{f:?}");
     refused(&t, &d, false, "Backup9 A", "without a backup");
+    assert!(!f.trash);
+    put(&m, "$RECYCLE.BIN/S-1-5-21/desktop.ini", b"x");
+    assert!(!look(&t, &d).trash);
+    put(&m, "$RECYCLE.BIN/S-1-5-21/$RABC.mov", b"x");
+    assert!(look(&t, &d).trash);
     // Too many to be that, or a drive that had a name.
     for i in 0..600 {
         put(&m, &format!("more/{i}.txt"), &[i as u8]);

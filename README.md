@@ -29,10 +29,13 @@ DITTO has four pages. You can drop files and folders on any of them, select seve
 
 Plug in two drives and they appear as drive A and drive B. A drive that DITTO hasn't seen needs a name once, so it can always be told apart.
 
+- **Name and format** gets a new drive ready. exFAT works on both Mac and Windows. Windows can also make NTFS, and a Mac can make APFS and Mac OS Extended (Journaled). DITTO only formats a drive when every file on it has two verified copies on other drives, or when it holds just a few files, such as the maker's setup files, and you agree to lose them. It refuses a drive it can't read, because a failing or Mac-formatted drive can look blank on Windows. Formatting also empties the drive's trash, and can't be undone.
+
 - **Back up to both.** Each original is read once and written to both drives, and its hash is made on the way.
 - **Verify now or later.** Now reads every copy back from the drive and compares it, which takes about as long as the copying. Later skips that, so you can get back to work. Press **Verify now** on the drive when it suits you; the originals aren't needed for it. Nothing counts as backed up until then.
 - **Quick compare** tells you whether two archive drives hold the same files, by name, size and date, in seconds to minutes. It offers to copy what's missing. It can't see damage.
 - **Full verify** reads every file on both drives and matches the hashes, which finds damage too. A 3 TB drive takes about 5 to 6 hours. You can stop and carry on later.
+- **Eject** before you unplug. An exFAT drive can lose files if it's pulled out while something is open.
 - **Sort the copy** puts a backup in the standard folders while it's copied. The original stays as it is.
 
 Nothing on a backup drive is written over. If a file there is different, the earlier one moves to `_older_versions`. If a drive fills up or is unplugged, the other one carries on. A project that was backed up before in other folders gets only its new files.

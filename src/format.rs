@@ -464,6 +464,8 @@ pub struct Found {
     pub archived: u64,
     /// The names it has in the index.
     pub known: Vec<(i64, String)>,
+    /// Something is in its trash, which the index leaves out.
+    pub trash: bool,
     /// It says it's blank. That's checked by reading it, right before it's formatted.
     pub raw: bool,
 }
@@ -472,6 +474,17 @@ impl Found {
     pub fn empty(&self) -> bool {
         self.locked.is_empty() && self.extras.is_empty() && self.archived == 0
     }
+}
+
+/// Is there anything in the trash? Each person has a folder of their own in it.
+fn trash(mount: &Path) -> bool {
+    let inside = |p: PathBuf| fs::read_dir(p).into_iter().flatten().flatten();
+    ["$RECYCLE.BIN", ".Trashes"]
+        .into_iter()
+        .flat_map(|t| inside(mount.join(t)))
+        .filter(|e| e.path().is_dir())
+        .flat_map(|e| inside(e.path()))
+        .any(|e| !scan::is_system_file(&e.file_name().to_string_lossy()))
 }
 
 /// What's on a disk, and whether it can go.
@@ -536,6 +549,7 @@ pub fn look(
                 out.known.push((i, x.name));
             }
         }
+        out.trash |= trash(mount);
         let held = mount.join(disk::HOLD_DIR);
         if fs::read_dir(&held).is_ok_and(|mut r| r.next().is_some()) {
             out.locked.push((

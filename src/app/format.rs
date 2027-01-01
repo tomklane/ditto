@@ -418,6 +418,17 @@ impl App {
             WARN
         };
         wrap(ui, &t, c);
+        if f.trash {
+            wrap(
+                ui,
+                if cfg!(windows) {
+                    "Its recycle bin isn't empty. What's in there is erased too."
+                } else {
+                    "Its trash isn't empty. What's in there is erased too."
+                },
+                WARN,
+            );
+        }
         if !f.extras.is_empty() {
             egui::ScrollArea::vertical()
                 .id_salt("extras")
