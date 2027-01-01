@@ -183,11 +183,11 @@ fn a_bad_copy_is_found_when_it_is_verified() {
     assert_eq!((damaged, problems), (1, 1));
     verify(&t, B);
     // A drive that returned something wrong isn't trusted for anything else either.
-    stays(&t, &p, "had errors");
+    stays(&t, &p, "has shown errors");
     // Backing up again replaces it, and a full check clears the drive.
     let r = back_up(&t, &p, &[A], true);
     assert_eq!((r.drives[0].copied, r.drives[0].replaced), (1, 1));
-    stays(&t, &p, "had errors");
+    stays(&t, &p, "has shown errors");
     run_check(
         &t.db(),
         t.id(A),
@@ -526,7 +526,7 @@ fn a_compare_cannot_be_fooled() {
         &no(),
     )
     .unwrap();
-    refused(&t, &p, "had errors");
+    refused(&t, &p, "has shown errors");
     let (t, p) = start();
     by_hand(&t, &p);
     // The same disk twice, one drive, or the folder on a backup drive itself.

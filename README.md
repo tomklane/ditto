@@ -35,6 +35,7 @@ Plug in two drives and they appear as drive A and drive B. A drive that DITTO ha
 - **Verify now or later.** Now reads every copy back from the drive and compares it, which takes about as long as the copying. Later skips that, so you can get back to work. Press **Verify now** on the drive when it suits you; the originals aren't needed for it. Nothing counts as backed up until then.
 - **Quick compare** tells you whether two archive drives hold the same files, by name, size and date, in seconds to minutes. It offers to copy what's missing. It can't see damage.
 - **Full verify** reads every file on both drives and matches the hashes, which finds damage too. A 3 TB drive takes about 5 to 6 hours. You can stop and carry on later.
+- **Check health…** (right-click a drive) shows what the drive reports about itself, such as parts it can't read, and checks its list of files with the system's own tool, in the mode that changes nothing. Many USB cases don't pass the drive's own report on, and DITTO says so. Repairing is up to you, after you've copied what's only on that drive. A drive in serious trouble doesn't count as a safe copy.
 - **Eject** before you unplug. An exFAT drive can lose files if it's pulled out while something is open.
 - **Sort the copy** puts a backup in the standard folders while it's copied. The original stays as it is.
 

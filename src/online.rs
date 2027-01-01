@@ -218,7 +218,7 @@ pub fn snapshot(cat: &Catalog, hidden: &[String]) -> Result<Value> {
         out.push(json!({
             "name": d.name, "backup": d.role == Role::Backup, "kept": d.location,
             "total": d.total, "free": d.free, "scanned": d.scanned,
-            "errors": !cat.problems_of(d.id, "check")?.is_empty(),
+            "errors": cat.is_sick(d.id)?,
             "listed": listed,
             "n": names, "p": up, "k": kinds, "s": sizes, "f": files, "m": dates,
             "c": checked, "t": stands, "g": copies,

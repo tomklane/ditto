@@ -6,10 +6,11 @@
 use crate::backup::{self, Backup, Report, Target};
 use crate::catalog::{same_time, Catalog, Entry, Hash, Role};
 
+use crate::health::{self, Hidden};
 use crate::reorg::Sorted;
 use crate::safety::{self, files_of, path_key};
 use crate::scan::{self, join, Progress, Seq, DIR, FILE, LINK, SEQUENCE};
-use crate::volumes::Volume;
+use crate::volumes::{self, Volume};
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -153,6 +154,10 @@ pub struct Compared {
     pub only_b: Vec<Item>,
     /// (on A, on B, why)
     pub differ: Vec<(Item, Item, String)>,
+    /// Room on A and on B that no file accounts for.
+    pub hidden: [Option<Hidden>; 2],
+    /// Free on A and on B.
+    pub free: [u64; 2],
 }
 
 impl Compared {
@@ -182,7 +187,15 @@ pub fn compare(
     }
     let (left, right) = (items_of(&cat, a.0)?, items_of(&cat, b.0)?);
     let m = matchup(&left, &right);
+    let drives = cat.drives()?;
+    let free = [a, b].map(|x| volumes::free(&x.1.mount).unwrap_or(x.1.free));
+    let hidden = [(a, free[0]), (b, free[1])].map(|(x, free)| {
+        let d = drives.iter().find(|d| d.id == x.0)?;
+        health::hidden(&x.1, free, d.files, d.size)
+    });
     let mut out = Compared {
+        hidden,
+        free,
         a: a.0,
         b: b.0,
         verified_at: i64::MAX,
@@ -303,11 +316,8 @@ fn usable(cat: &Catalog, t: &Target) -> Result<String> {
     if d.role != Role::Backup {
         bail!("{} isn't set up as a backup drive", d.name);
     }
-    if !cat.problems_of(d.id, "check")?.is_empty() {
-        bail!(
-            "{} had errors when it was last verified, so it can't be used for this",
-            d.name
-        );
+    if cat.is_sick(d.id)? {
+        bail!("{} has shown errors, so it can't be used for this", d.name);
     }
     Ok(d.name)
 }

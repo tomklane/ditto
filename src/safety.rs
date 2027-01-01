@@ -87,7 +87,7 @@ impl<'a> Judge<'a> {
     /// file that couldn't be read or didn't match isn't taken at its word about the others.
     pub fn by_record(mut self) -> Result<Judge<'a>> {
         for id in self.drives.keys() {
-            if !self.cat.problems_of(*id, "check")?.is_empty() {
+            if self.cat.is_sick(*id)? {
                 self.sick.insert(*id);
             }
         }
@@ -163,7 +163,7 @@ impl<'a> Judge<'a> {
                 continue;
             }
             let bad = if self.sick.contains(&d.id) {
-                Some(format!("{} had errors when it was last verified", d.name))
+                Some(format!("{} has shown errors", d.name))
             } else if d.label_id.is_empty() {
                 Some(format!("{} has no label yet", d.name))
             } else if d.disk.is_empty() {

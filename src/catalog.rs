@@ -769,6 +769,22 @@ impl Catalog {
         Ok(v)
     }
 
+    /// Has this drive shown anything that means its copies can't be relied on? A file that
+    /// couldn't be read or didn't match, or a drive or file list in trouble.
+    pub fn is_sick(&self, drive: i64) -> Result<bool> {
+        use crate::health::{HEALTH, SERIOUS, STATUS};
+        if !self.problems_of(drive, "check")?.is_empty() {
+            return Ok(true);
+        }
+        for k in [STATUS, HEALTH] {
+            let v = self.problems_of(drive, k)?;
+            if v.iter().any(|p| SERIOUS.contains(&p.1.as_str())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn problems_of(&self, drive: i64, kind: &str) -> Result<Vec<(String, String)>> {
         let mut st = self.db.prepare(
             "SELECT path,message FROM problems WHERE drive=?1 AND kind=?2 ORDER BY path",

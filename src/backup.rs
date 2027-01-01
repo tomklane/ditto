@@ -751,8 +751,13 @@ pub fn run(b: Backup) -> Result<Report> {
         if t.vol.total > 0 {
             let free = crate::volumes::free(&t.vol.mount).unwrap_or(t.vol.free);
             if need > 0 && need + SPARE.min(t.vol.total / 100) > free {
+                let d = cat.drives()?.into_iter().find(|d| d.id == t.drive);
+                let why = d
+                    .and_then(|d| crate::health::hidden(&t.vol, free, d.files, d.size))
+                    .map(|h| format!(". {}", h.why()))
+                    .unwrap_or_default();
                 report.drives[ti].stopped = Some(format!(
-                    "Not enough room: {} is needed and {} is free",
+                    "Not enough room: {} is needed and {} is free{why}",
                     size(need),
                     size(free)
                 ));

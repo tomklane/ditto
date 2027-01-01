@@ -38,6 +38,11 @@ pub const FAILING: &str =
     "The drive reports that it's failing. Copy everything off it now, and don't use it again";
 pub const MESSY: &str =
     "The list of files on it is damaged. Copy what's only on this drive first, then repair it";
+pub const WORN: &str =
+    "The drive has parts it can't read or write any more. Make sure everything on it has another \
+     copy, and replace it";
+/// With any of these, a drive's copies don't count as safe ones.
+pub const SERIOUS: [&str; 3] = [FAILING, MESSY, WORN];
 pub const UNCLEAN: &str =
     "It wasn't ejected last time, or it was in use when the computer stopped. Check its health";
 
@@ -45,6 +50,7 @@ impl Health {
     pub fn good(&self) -> bool {
         self.trouble.is_empty() && self.files != Some(false)
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     fn say(&mut self, t: &str) {
         if !self.trouble.iter().any(|x| x == t) {
             self.trouble.push(t.into());
@@ -52,6 +58,7 @@ impl Health {
     }
 }
 
+#[cfg(any(windows, test))]
 fn letter(mount: &Path) -> Option<char> {
     let m = mount.to_string_lossy().into_owned();
     let mut c = m.chars();
@@ -183,9 +190,82 @@ fn from_mac(smart: &str) -> Health {
     h
 }
 
+/// Only for working on DITTO itself: made-up answers, to look at the windows with.
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn quick(_: &[PathBuf]) -> Result<Vec<(PathBuf, Health)>> {
-    Ok(vec![])
+pub fn quick(mounts: &[PathBuf]) -> Result<Vec<(PathBuf, Health)>> {
+    let Some(f) = std::env::var_os("DITTO_TEST_HEALTH") else {
+        return Ok(vec![]);
+    };
+    let v: std::collections::HashMap<PathBuf, Health> = serde_json::from_slice(&std::fs::read(f)?)?;
+    Ok(v.into_iter().filter(|(m, _)| mounts.contains(m)).collect())
+}
+
+// ----- room -----------------------------------------------------------------------------------
+
+/// Room on a drive that no file in the index accounts for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hidden {
+    pub size: u64,
+    /// Of that, in its trash.
+    pub trash: u64,
+}
+
+/// A file takes up whole blocks, of up to 1 MB each, so a little more than its size.
+const BLOCK: u64 = 1 << 20;
+
+/// Is a lot of a drive taken by something that isn't a file DITTO can see? That's its trash, or
+/// room that was lost when a copy was cut off.
+pub fn hidden(vol: &Volume, free: u64, files: u64, size: u64) -> Option<Hidden> {
+    if vol.total == 0 || vol.system || vol.id.starts_with("folder:") {
+        return None;
+    }
+    let used = vol.total.saturating_sub(free);
+    let normal = size + files * BLOCK + vol.total / 500;
+    let more = used.checked_sub(normal)?;
+    if more < 1_000_000_000 {
+        return None;
+    }
+    Some(Hidden {
+        size: used - size,
+        trash: trash(&vol.mount),
+    })
+}
+
+/// How much is in the trash, as far as it can be read.
+fn trash(mount: &Path) -> u64 {
+    ["$RECYCLE.BIN", ".Trashes"]
+        .iter()
+        .flat_map(|t| walkdir::WalkDir::new(mount.join(t)))
+        .filter_map(|e| e.ok()?.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+impl Hidden {
+    pub fn why(&self) -> String {
+        use crate::util::size;
+        let bin = if cfg!(target_os = "macos") {
+            "trash"
+        } else {
+            "recycle bin"
+        };
+        let all = size(self.size);
+        if self.trash > self.size / 2 {
+            format!(
+                "{all} on it is taken by things that aren't in the list. {} of that is in its \
+                 {bin}. Empty that, and compare again",
+                size(self.trash)
+            )
+        } else {
+            format!(
+                "{all} on it is taken, but not by any file DITTO can see. Its {bin} has {}. The \
+                 rest was probably lost when a copy was cut off. Check its health: a repair gives \
+                 that room back",
+                size(self.trash)
+            )
+        }
+    }
 }
 
 // ----- the full check -------------------------------------------------------------------------
@@ -330,10 +410,7 @@ fn counters(v: &serde_json::Value, h: &mut Health) {
             h.facts
                 .push((format!("Parts it couldn't {what}"), count(x)));
             if x > 0 {
-                h.say(
-                    "The drive has parts it can't read or write any more. Make sure everything on \
-                     it has another copy, and replace it",
-                );
+                h.say(WORN);
             }
         }
     }
@@ -381,6 +458,7 @@ fn look_inside(_: &Path, h: &mut Health) -> Result<()> {
 }
 
 /// The last lines that say something, without the counting up.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn tidy(t: &str) -> String {
     let v: Vec<&str> = t
         .split(['\n', '\r'])
@@ -443,6 +521,33 @@ mod tests {
         assert!(!go(json!({"hours": 1, "read": 3})).good());
         assert!(!go(json!({"heat": 66, "kind": "HDD"})).good());
         assert!(!go(json!({"wear": 95})).good());
+    }
+
+    #[test]
+    fn room_that_nothing_accounts_for() {
+        let d = tempfile::tempdir().unwrap();
+        let v = Volume {
+            total: 3_000_600_000_000,
+            id: "disk".into(),
+            ..crate::volumes::folder(d.path())
+        };
+        // Many small files take more room than their size, and that's normal.
+        assert_eq!(hidden(&v, 7_500_000_000, 172_459, 2_890_900_000_000), None);
+        assert_eq!(hidden(&v, 68_100_000_000, 3_604, 2_929_000_000_000), None);
+        let h = hidden(&v, 429_800_000_000, 3_582, 2_438_100_000_000).unwrap();
+        assert_eq!(h.size / 1_000_000_000, 132);
+        assert!(h.why().contains("cut off"), "{}", h.why());
+        let bin = d.path().join("$RECYCLE.BIN/S-1");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("a"), [0; 99]).unwrap();
+        assert_eq!(trash(d.path()), 99);
+        let h = Hidden {
+            size: 100,
+            trash: 99,
+        };
+        assert!(h.why().contains("Empty that"));
+        // A folder isn't a drive, so its size says nothing.
+        assert_eq!(hidden(&crate::volumes::folder(d.path()), 0, 0, 0), None);
     }
 
     #[test]

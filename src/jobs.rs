@@ -49,6 +49,8 @@ pub enum Kind {
     Eject,
     /// Anything to do with the online index.
     Online,
+    /// Checking a drive itself.
+    Health,
 }
 
 impl Kind {
@@ -92,6 +94,7 @@ impl Kind {
             Kind::Format => "Formatting",
             Kind::Eject => "Ejecting",
             Kind::Online => "Updating",
+            Kind::Health => "Checking the health of",
         }
     }
 }
@@ -140,6 +143,7 @@ pub enum Outcome {
     DiskLooked(Box<crate::format::Disk>, crate::format::Found),
     Formatted(i64, Volume),
     Ejected,
+    Health(Box<crate::health::Health>),
     Online(Box<crate::online::Ended>),
     Stopped,
     Failed(String),

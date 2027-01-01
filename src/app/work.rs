@@ -112,6 +112,7 @@ pub(super) enum Do {
     OnlySet(Option<(String, Vec<i64>)>),
     /// Open the window for the online index.
     Online,
+    CheckHealth(Volume),
     /// Keep this project off it, or show it again.
     HideOnline(String),
     /// Compare the two drives by name, size and date.
@@ -477,6 +478,7 @@ impl App {
                 self.show(View::Index);
             }
             Do::Online => self.open_online(),
+            Do::CheckHealth(v) => self.check_health(v),
             Do::HideOnline(n) => self.hide_online(&n),
             Do::Eject(v) => {
                 if self.busy(&v.mount) {
@@ -908,6 +910,9 @@ impl App {
     ) -> Option<(String, Color32)> {
         if matches!(kind, Kind::LookDisk | Kind::Format) {
             return self.format_done(kind, o);
+        }
+        if kind == Kind::Health {
+            return self.health_done(o);
         }
         if kind == Kind::Online {
             return self.online_done(o);

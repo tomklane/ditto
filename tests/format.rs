@@ -140,6 +140,35 @@ fn only_what_is_safe_elsewhere_can_go() {
 }
 
 #[test]
+fn a_failing_drive_is_not_one_of_the_two() {
+    use ditto::health::{FAILING, HEALTH, STATUS, UNCLEAN};
+    let t = T::new();
+    let p = t.drive("work").join("Lantern");
+    put(&p, "a.mov", &big(1, 9000));
+    t.scan("work");
+    t.cat().set_role(t.id("work"), Role::Work).unwrap();
+    for d in ["Backup1 A", "Backup1 B", "Backup2 A"] {
+        t.backup_drive(d);
+    }
+    back_up(&t, &p, &["Backup1 A", "Backup1 B", "Backup2 A"]);
+    let one = disk(&t.drive("Backup1 A"));
+    let set = |kind, m: &[&str]| {
+        let v: Vec<(String, String)> = m.iter().map(|m| (String::new(), m.to_string())).collect();
+        t.cat().set_problems(t.id("Backup2 A"), kind, &v).unwrap();
+    };
+    assert!(look(&t, &one).locked.is_empty());
+    for kind in [STATUS, HEALTH] {
+        set(kind, &[FAILING]);
+        refused(&t, &one, true, "New", "Backup2 A has shown errors");
+        set(kind, &[]);
+        assert!(look(&t, &one).locked.is_empty());
+    }
+    // Unplugged without ejecting: worth a check, but its copies were still read and right.
+    set(STATUS, &[UNCLEAN]);
+    assert!(look(&t, &one).locked.is_empty());
+}
+
+#[test]
 fn setup_files_on_a_new_disk_need_a_yes() {
     let t = T::new();
     let m = t.drive("New disk");

@@ -486,11 +486,8 @@ impl App {
                     });
                 }
                 Slot::Ready(d, v) => {
-                    let sick = !self
-                        .cat
-                        .problems_of(d.id, "check")
-                        .unwrap_or_default()
-                        .is_empty();
+                    let sick = d.problems > 0 && self.cat.is_sick(d.id).unwrap_or(false);
+                    let note = self.health.trouble(&v.mount).map(String::from);
                     ui.horizontal(|ui| {
                         disk_picture(ui, if sick { BAD } else { ACCENT }, 46.0);
                         ui.vertical(|ui| {
@@ -540,13 +537,22 @@ impl App {
                                 .fill(if used > 0.95 { WARN } else { ACCENT }),
                         );
                     }
-                    if sick {
+                    if let Some(n) = &note {
+                        wrap(ui, n, if sick { BAD } else { WARN });
+                        let on = !self.busy(&v.mount);
+                        if ui
+                            .add_enabled(on, egui::Button::new("Check health…"))
+                            .clicked()
+                        {
+                            todo.push(Todo::Work(Do::CheckHealth(v.clone())));
+                        }
+                    } else if sick {
                         wrap(
-                        ui,
-                        "Some files couldn't be read or didn't match. Its copies don't count until \
-                         a full verify finds nothing wrong.",
-                        BAD,
-                    );
+                            ui,
+                            "This drive has shown errors. Its copies don't count until a health \
+                             check and a full verify find nothing wrong.",
+                            BAD,
+                        );
                     }
                     let waiting: u64 = self
                         .work
@@ -592,6 +598,12 @@ impl App {
                 }
                 if ui.add_enabled(idle, egui::Button::new("Eject")).clicked() {
                     todo.push(Todo::Work(Do::Eject(v.clone())));
+                }
+                if ui
+                    .add_enabled(idle, egui::Button::new("Check health…"))
+                    .clicked()
+                {
+                    todo.push(Todo::Work(Do::CheckHealth(v.clone())));
                 }
                 ui.separator();
                 if ui.add_enabled(idle, egui::Button::new("Format…")).clicked() {
@@ -722,9 +734,22 @@ impl App {
                 )
             };
             wrap(ui, &v, DIM);
-            for (items, on, from, to) in
-                [(&c.only_a, &a.name, a.id, b), (&c.only_b, &b.name, b.id, a)]
-            {
+            for (h, d, v) in [(c.hidden[0], a, av), (c.hidden[1], b, bv)] {
+                let Some(h) = h else { continue };
+                ui.add_space(4.0);
+                wrap(ui, &format!("{}: {}.", d.name, h.why()), WARN);
+                if h.trash <= h.size / 2
+                    && ui
+                        .add_enabled(idle, egui::Button::new("Check health…"))
+                        .clicked()
+                {
+                    todo.push(Todo::Work(Do::CheckHealth(v.clone())));
+                }
+            }
+            for (items, on, from, to, room) in [
+                (&c.only_a, &a.name, a.id, b, c.free[1]),
+                (&c.only_b, &b.name, b.id, a, c.free[0]),
+            ] {
                 if items.is_empty() {
                     continue;
                 }
@@ -738,7 +763,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_enabled(
-                                idle && !self.changing(),
+                                idle && !self.changing() && bytes(items) < room,
                                 egui::Button::new(format!("Copy them to {}", to.name)),
                             )
                             .clicked()
@@ -747,6 +772,18 @@ impl App {
                         }
                     });
                 });
+                if bytes(items) >= room {
+                    wrap(
+                        ui,
+                        &format!(
+                            "They don't fit: {} has {} free, so it's {} short.",
+                            to.name,
+                            size(room),
+                            size(bytes(items) - room)
+                        ),
+                        WARN,
+                    );
+                }
                 let v: Vec<(String, String)> = items
                     .iter()
                     .map(|i| (i.path.clone(), size(i.size)))

@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod format;
+mod health;
 mod online;
 mod pages;
 mod reorganize;
@@ -168,6 +169,7 @@ pub struct App {
     /// Backup sets that show their drives in the list.
     open_sets: std::collections::HashSet<String>,
     online: online::Page,
+    health: health::Watch,
     quitting: bool,
 }
 
@@ -236,6 +238,7 @@ impl App {
             index: Default::default(),
             open_sets: Default::default(),
             online: online::Page::load(),
+            health: Default::default(),
             quitting: false,
         };
         app.reload();
@@ -1049,7 +1052,18 @@ impl App {
                     let vol = self.volume_of(d, &mounted);
                     let on = self.view == View::Drives && self.drive == Some(d.id);
                     let free = vol.map(|v| !v.id.starts_with("folder:") && !v.system);
-                    let (r, out) = drive_row(ui, d, vol.is_some(), on, deep, free == Some(true));
+                    let ill = d.problems > 0 && self.cat.is_sick(d.id).unwrap_or(false);
+                    let note = vol.and_then(|v| self.health.trouble(&v.mount));
+                    let (r, out) = drive_row(
+                        ui,
+                        d,
+                        vol.is_some(),
+                        on,
+                        deep,
+                        free == Some(true),
+                        ill,
+                        note,
+                    );
                     match vol {
                         Some(v) if out => todo.push(Todo::Work(Do::Eject(v.clone()))),
                         _ if r.clicked() => todo.push(Todo::Open(d.id, None, None)),
@@ -1078,7 +1092,10 @@ impl App {
                         .filter(|d| self.volume_of(d.1, &mounted).is_some())
                         .count();
                     let drives: Vec<&Drive> = v.iter().map(|d| d.1).collect();
-                    let (r, arrow) = set_row(ui, &set, &drives, plugged, open, on);
+                    let ill = drives
+                        .iter()
+                        .any(|d| d.problems > 0 && self.cat.is_sick(d.id).unwrap_or(false));
+                    let (r, arrow) = set_row(ui, &set, &drives, plugged, open, on, ill);
                     if arrow || r.double_clicked() {
                         flip = Some(set.clone());
                     } else if r.clicked() {
@@ -1119,6 +1136,13 @@ impl App {
         if let Some(v) = vol.filter(|v| !v.id.starts_with("folder:") && !v.system) {
             if ui.add_enabled(idle, egui::Button::new("Eject")).clicked() {
                 todo.push(Todo::Work(Do::Eject(v.clone())));
+                ui.close();
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Check health…"))
+                .clicked()
+            {
+                todo.push(Todo::Work(Do::CheckHealth(v.clone())));
                 ui.close();
             }
             if ui.add_enabled(idle, egui::Button::new("Format…")).clicked() {
@@ -2496,6 +2520,8 @@ impl eframe::App for App {
         self.dialogs(&ctx, &mut todo);
         self.format_window(&ctx);
         self.online_window(&ctx);
+        self.health_window(&ctx);
+        self.watch_health();
         self.keep_online();
         self.act(todo);
     }
@@ -2593,6 +2619,7 @@ fn set_row(
     plugged: usize,
     open: bool,
     on: bool,
+    ill: bool,
 ) -> (egui::Response, bool) {
     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
     if on {
@@ -2639,7 +2666,7 @@ fn set_row(
             Align2::RIGHT_CENTER,
             plural(bad, "problem", "problems"),
             small,
-            WARN,
+            if ill { BAD } else { WARN },
         );
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
@@ -2651,7 +2678,8 @@ fn set_row(
     (resp, arrow.clicked())
 }
 
-/// The second answer: Eject was pressed.
+/// The second answer: Eject was pressed. `ill`: its copies can't be relied on.
+#[allow(clippy::too_many_arguments)]
 fn drive_row(
     ui: &mut Ui,
     d: &Drive,
@@ -2659,6 +2687,8 @@ fn drive_row(
     on: bool,
     deep: bool,
     eject: bool,
+    ill: bool,
+    note: Option<&str>,
 ) -> (egui::Response, bool) {
     let (mut r, resp) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
@@ -2708,7 +2738,7 @@ fn drive_row(
             Align2::RIGHT_CENTER,
             plural(d.problems, "problem", "problems"),
             small,
-            WARN,
+            if ill { BAD } else { WARN },
         );
     } else if d.is_scanned() && d.total > 0 {
         let bar = Rect::from_min_size(
@@ -2727,7 +2757,9 @@ fn drive_row(
     } else {
         "Gray circle: not plugged in".to_string()
     };
-    if d.problems > 0 {
+    if let Some(n) = note {
+        tip += &format!("\n{n}");
+    } else if d.problems > 0 {
         tip +=
             "\nYellow: DITTO couldn't read some of it. Click the drive, then Report, to see what";
     } else if d.total > 0 && d.free as f32 / (d.total as f32) < 0.05 {

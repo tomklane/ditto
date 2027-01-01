@@ -261,7 +261,7 @@ pub fn at(cat: &Catalog, now: i64) -> Result<Standing> {
         if d.role == Role::Backup
             && !d.label_id.is_empty()
             && !d.disk.is_empty()
-            && cat.problems_of(d.id, "check")?.is_empty()
+            && !cat.is_sick(d.id)?
         {
             trusted.insert(d.id);
         }
