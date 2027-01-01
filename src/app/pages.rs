@@ -227,6 +227,15 @@ impl App {
         })
     }
 
+    /// The slot a new drive goes in: one without a backup drive, if there is one.
+    pub(super) fn free_slot(&self) -> usize {
+        let s = self.slots();
+        let free = |want: fn(&Slot) -> bool| s.iter().position(want);
+        free(|s| matches!(s, Slot::Empty | Slot::Blank(_)))
+            .or_else(|| free(|s| !matches!(s, Slot::Ready(..))))
+            .unwrap_or(1)
+    }
+
     /// The labelled drives in the slots.
     pub(super) fn slot_drives(&self) -> Vec<(Drive, Volume)> {
         self.slots()

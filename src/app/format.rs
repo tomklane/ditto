@@ -72,6 +72,8 @@ pub(super) struct Window {
     typed: String,
     fs: Fs,
     extras_ok: bool,
+    /// The cursor was put in the name field.
+    focused: bool,
 }
 
 fn disk_name(d: &Disk) -> String {
@@ -99,7 +101,7 @@ fn shown(d: &Disk) -> String {
         .map(|p| match (&p.mount, p.label.is_empty()) {
             (Some(m), true) => m.display().to_string(),
             (_, false) => p.label.clone(),
-            _ => "a part this computer can't read".into(),
+            _ => "Can't be read on this computer".into(),
         })
         .collect();
     if d.raw {
@@ -123,6 +125,7 @@ impl App {
             typed: String::new(),
             fs: Fs::ExFat,
             extras_ok: false,
+            focused: false,
         });
     }
 
@@ -166,6 +169,7 @@ impl App {
 
     /// A job for this window ended.
     pub(super) fn format_done(&mut self, kind: Kind, o: &Outcome) -> Option<(String, Color32)> {
+        let free = self.free_slot();
         let w = self.work.format.as_mut();
         match o {
             Outcome::DiskLooked(d, f) => {
@@ -182,7 +186,7 @@ impl App {
                 self.work.format = None;
                 self.work.slots.compared = None;
                 let p = &mut self.work.slots.picked;
-                let i = slot.unwrap_or(if p[0].is_none() { 0 } else { 1 });
+                let i = slot.unwrap_or(free);
                 p[i] = Some(v.mount.clone());
                 // Shown right away, without waiting for the next look at what's plugged in.
                 let mut all = self.volumes.lock().unwrap();
@@ -204,8 +208,14 @@ impl App {
                 }
             }
             _ => {
-                if kind == Kind::LookDisk {
-                    self.work.format = None;
+                match w {
+                    Some(w) if kind == Kind::Format => {
+                        w.step = Step::Failed(
+                            "It was stopped. If the drive doesn't open any more, format it again"
+                                .into(),
+                        )
+                    }
+                    _ => self.work.format = None,
                 }
                 None
             }
@@ -377,7 +387,10 @@ impl App {
     ) -> bool {
         head(ui, d, "Name and format", ACCENT);
         let old = f.known.first().map(|k| k.1.clone());
-        let t = if f.empty() {
+        let t = if f.raw {
+            "This drive looks blank. DITTO reads it to make sure before it changes anything."
+                .to_string()
+        } else if f.empty() {
             "There are no files on this drive, so there's nothing to lose.".to_string()
         } else if f.extras.is_empty() {
             format!(
@@ -421,19 +434,25 @@ impl App {
                         });
                     }
                 });
-            ui.checkbox(
-                &mut w.extras_ok,
-                "I don't need any of these. They can be erased for good",
-            );
+            ui.scope(|ui| {
+                ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, DIM);
+                ui.checkbox(
+                    &mut w.extras_ok,
+                    "I don't need any of these. They can be erased for good",
+                );
+            });
         }
         ui.add_space(4.0);
         ui.label(strong("Drive name"));
-        ui.add(
+        let r = ui.add(
             egui::TextEdit::singleline(&mut w.name)
                 .hint_text("For example: Backup20 A")
                 .margin(egui::Margin::symmetric(9, 6))
                 .desired_width(f32::INFINITY),
         );
+        if !std::mem::replace(&mut w.focused, true) {
+            r.request_focus();
+        }
         let name = w.name.trim().to_string();
         let short = format::short_name(&name, w.fs);
         if !name.is_empty() && short != name {

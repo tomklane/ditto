@@ -360,13 +360,9 @@ fn a_real_disk_is_formatted_named_and_used() {
     assert!(!e.touched && e.why.contains("something on it"), "{e}");
     drop(i);
 
-    fs::remove_file(t.dir.path().join(if cfg!(windows) {
-        "test.vhd"
-    } else {
-        "test.img"
-    }))
-    .unwrap();
-    let i = Image::new(t.dir.path());
+    let second = t.dir.path().join("second");
+    fs::create_dir(&second).unwrap();
+    let i = Image::new(&second);
     let erase = |j: &format::Job| format::erase_now(j, true);
     let go = |d: &Disk, fs, name: &str, ok, m: &[(i64, Volume)]| {
         format::format_with(

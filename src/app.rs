@@ -917,7 +917,7 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if j.stopping() {
                         ui.label(RichText::new("Stopping…").color(DIM));
-                    } else if ui.button("Stop").clicked() {
+                    } else if j.kind != Kind::Format && ui.button("Stop").clicked() {
                         j.stop();
                     }
                     let now = j.progress.now.lock().unwrap().clone();
