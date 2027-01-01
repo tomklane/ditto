@@ -450,6 +450,12 @@ fn a_duplicate_only_goes_when_two_others_are_proven() {
     assert!(t.drive("BACKUP_05B").join("Lemon (old)/cam/x.mov").exists());
     clear("BACKUP_05B").unwrap();
     // The working drive too: only what's proven, however deep.
+    // It has no label, which doesn't matter for what goes.
+    let l = left("work");
+    assert!(l.read.len() == 2 && l.ready == 0, "{l:?}");
+    read_everything(&t, &["work"]);
+    let l = left("work");
+    assert!(l.read.is_empty() && l.ready == 500_000, "{l:?}");
     let r = clear("work").unwrap();
     assert_eq!(r.files, 2, "{r:?}");
     assert!(!t.drive("work").join("MAIN/old").exists());
