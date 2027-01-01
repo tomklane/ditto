@@ -160,6 +160,9 @@ fn a_failing_drive_is_not_one_of_the_two() {
     for kind in [STATUS, HEALTH] {
         set(kind, &[FAILING]);
         refused(&t, &one, true, "New", "Backup2 A has shown errors");
+        // Scanning it again doesn't make it well.
+        t.scan("Backup2 A");
+        refused(&t, &one, true, "New", "Backup2 A has shown errors");
         set(kind, &[]);
         assert!(look(&t, &one).locked.is_empty());
     }

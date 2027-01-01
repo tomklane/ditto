@@ -710,9 +710,10 @@ impl Catalog {
                 params![drive, vol.disk],
             )?;
         }
-        // What a check found stays on the report until the next check.
+        // What a check found stays on the report until the next check, and so does what the
+        // drive or the system said about its health. Listing files says nothing about that.
         tx.execute(
-            "DELETE FROM problems WHERE drive=?1 AND kind<>'check'",
+            "DELETE FROM problems WHERE drive=?1 AND kind NOT IN ('check','health','status')",
             [drive],
         )?;
         {
