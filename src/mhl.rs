@@ -227,11 +227,14 @@ pub fn after_backup(cat: &Catalog, t: &Target, files: &[Original], stamp: &str) 
 
 /// After a project was reorganized its files have new paths. The list DITTO made before goes to
 /// DITTO's own folder, and a new one is made from the hashes it has.
-pub fn after_move(cat: &Catalog, drive: i64, mount: &Path, project: &str) -> Result<()> {
-    let dir = mount.join(project).join(FOLDER);
-    if !dir.join(CHAIN).exists() || !ours(&dir) {
+pub fn after_move(cat: &Catalog, drive: i64, mount: &Path, was: &str, project: &str) -> Result<()> {
+    let Some(dir) = [was, project]
+        .iter()
+        .map(|p| mount.join(p).join(FOLDER))
+        .find(|d| is_ours(d))
+    else {
         return Ok(());
-    }
+    };
     let mut lines = Vec::new();
     for (e, p) in cat.tree(drive, project)? {
         let Some(path) = p.strip_prefix(&format!("{project}/")) else {
@@ -272,11 +275,27 @@ pub fn after_move(cat: &Catalog, drive: i64, mount: &Path, project: &str) -> Res
         .join(format!("{}_{project}", now()));
     fs::create_dir_all(old.parent().unwrap())?;
     disk::move_new(&dir, &old)?;
+    // Only if nothing else is left in it.
+    let _ = fs::remove_dir(mount.join(was));
     if !lines.is_empty() {
         lines.sort_by(|a, b| a.path.cmp(&b.path));
         write(&mount.join(project), &lines, now())?;
     }
     Ok(())
+}
+
+/// Did DITTO make every list in this folder?
+pub fn is_ours(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n == FOLDER)
+        && dir.join(CHAIN).is_file()
+        && ours(dir)
+        // Nothing else may hide in here.
+        && fs::read_dir(dir).is_ok_and(|r| {
+            r.flatten().all(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n == CHAIN || n.ends_with(".mhl") || crate::scan::is_system_file(&n)
+            })
+        })
 }
 
 fn ours(dir: &Path) -> bool {

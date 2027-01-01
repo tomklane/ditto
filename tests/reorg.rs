@@ -131,12 +131,12 @@ fn one_disk_at_a_time_and_every_file_survives() {
     let (t, _) = setup();
     let p = plan(&t);
     let (a, b) = (t.drive("Backup19 A"), t.drive("Backup19 B"));
-    let was = contents(&a.join(P));
+    let was = footage(&a.join(P));
     let r = apply(&t, &p, "Backup19 A").unwrap();
     assert!(r.damaged.is_empty() && !r.cut_short, "{r:?}");
     assert_eq!(r.checked, 20);
     assert!(!a.join(P).exists());
-    let now = contents(&a.join("2024-03_harbor_lights"));
+    let now = footage(&a.join("2024-03_harbor_lights"));
     assert_eq!(sums(&now), sums(&was));
     for f in [
         "01_cam_orig/A001/A001C001.mov",
@@ -151,7 +151,7 @@ fn one_disk_at_a_time_and_every_file_survives() {
         assert!(now.contains_key(f), "{f} in {:#?}", now.keys());
     }
     // Disk B wasn't touched, and the project still has two checked copies.
-    assert_eq!(contents(&b.join(P)), was);
+    assert_eq!(footage(&b.join(P)), was);
     assert_eq!(
         reorg::blocked(&t.cat(), t.id("Backup19 B"), P).unwrap(),
         None
@@ -169,7 +169,7 @@ fn one_disk_at_a_time_and_every_file_survives() {
 
     // Then disk B.
     apply(&t, &p, "Backup19 B").unwrap();
-    assert_eq!(contents(&b.join("2024-03_harbor_lights")), now);
+    assert_eq!(footage(&b.join("2024-03_harbor_lights")), now);
     let pr = t.cat().projects().unwrap();
     assert_eq!(pr.len(), 1);
     assert_eq!(pr[0].copies, ditto::catalog::Copies::Checked(2));
@@ -177,7 +177,7 @@ fn one_disk_at_a_time_and_every_file_survives() {
     // And all the way back.
     for d in ["Backup19 A", "Backup19 B"] {
         undo(&t, d).unwrap();
-        assert_eq!(contents(&t.drive(d).join(P)), was, "{d}");
+        assert_eq!(footage(&t.drive(d).join(P)), was, "{d}");
         assert!(!t.drive(d).join("2024-03_harbor_lights").exists());
     }
     assert!(t.cat().reorgs().unwrap().is_empty());
@@ -193,10 +193,10 @@ fn it_needs_two_checked_copies_and_a_matching_index() {
     let (t, _) = setup();
     let p = plan(&t);
     let refused = |t: &T, d: &str, why: &str| {
-        let before = contents(&t.drive(d));
+        let before = footage(&t.drive(d));
         let e = format!("{:#}", apply(t, &p, d).unwrap_err());
         assert!(e.contains(why), "{e}");
-        assert_eq!(contents(&t.drive(d)), before);
+        assert_eq!(footage(&t.drive(d)), before);
     };
     // Something was added since the scan.
     let extra = t.drive("Backup19 A").join(P).join("Footage/late.mov");
@@ -228,12 +228,12 @@ fn a_failed_move_puts_everything_back() {
     let (t, _) = setup();
     let p = plan(&t);
     let root = t.drive("Backup19 A");
-    let was = contents(&root.join(P));
+    let was = footage(&root.join(P));
     // A file is in the way of one of the later moves.
     put(&root, "2024-03_harbor_lights/12_documents", b"in the way");
     let e = format!("{:#}", apply(&t, &p, "Backup19 A").unwrap_err());
     assert!(e.contains("put back"), "{e}");
-    assert_eq!(contents(&root.join(P)), was);
+    assert_eq!(footage(&root.join(P)), was);
     assert_eq!(
         fs::read(root.join("2024-03_harbor_lights/12_documents")).unwrap(),
         b"in the way"
@@ -400,7 +400,7 @@ fn a_copy_can_be_sorted_while_the_original_stays_as_it_is() {
     );
 
     let new = t.drive("Backup18 B").join("2025-11_lantern_s1");
-    let got = contents(&new);
+    let got = footage(&new);
     for f in SHOW {
         assert!(got.contains_key(f), "{f} in {:#?}", got.keys());
     }
@@ -410,7 +410,7 @@ fn a_copy_can_be_sorted_while_the_original_stays_as_it_is() {
     assert!(!new.join("103").exists(), "no empty leftovers");
     fs::remove_file(new.join("102/late.mov")).unwrap();
     fs::remove_dir(new.join("102")).unwrap();
-    assert_eq!(sums(&contents(&new)), sums(&contents(&old)));
+    assert_eq!(sums(&footage(&new)), sums(&footage(&old)));
 
     // Again: nothing to do.
     let r = copy(&t, &old, Some(s), &["Backup18 B"]);
@@ -437,10 +437,10 @@ fn loose_sequences_and_episodes_move_and_come_back() {
     let cat = t.cat();
     let p = sort_show(reorg::propose(&cat, a, "Lantern S1").unwrap());
     let root = t.drive("Backup19 A");
-    let was = contents(&root.join("Lantern S1"));
+    let was = footage(&root.join("Lantern S1"));
     let r = apply(&t, &p, "Backup19 A").unwrap();
     assert!(r.damaged.is_empty(), "{r:?}");
-    let got = contents(&root.join("2025-11_lantern_s1"));
+    let got = footage(&root.join("2025-11_lantern_s1"));
     for f in SHOW {
         assert!(got.contains_key(f), "{f} in {:#?}", got.keys());
     }
@@ -453,7 +453,7 @@ fn loose_sequences_and_episodes_move_and_come_back() {
     );
     let r = undo(&t, "Backup19 A").unwrap();
     assert!(r.damaged.is_empty(), "{r:?}");
-    assert_eq!(contents(&root.join("Lantern S1")), was);
+    assert_eq!(footage(&root.join("Lantern S1")), was);
     assert!(!root.join("2025-11_lantern_s1").exists());
 }
 
@@ -468,7 +468,7 @@ fn a_blocked_frame_puts_the_whole_sequence_back() {
     let cat = t.cat();
     let p = sort_show(reorg::propose(&cat, a, "Lantern S1").unwrap());
     let root = t.drive("Backup19 A");
-    let was = contents(&root.join("Lantern S1"));
+    let was = footage(&root.join("Lantern S1"));
     put(
         &root,
         "2025-11_lantern_s1/08_vfx/103/fx.0007.exr",
@@ -476,5 +476,5 @@ fn a_blocked_frame_puts_the_whole_sequence_back() {
     );
     let e = format!("{:#}", apply(&t, &p, "Backup19 A").unwrap_err());
     assert!(e.contains("put back"), "{e}");
-    assert_eq!(contents(&root.join("Lantern S1")), was);
+    assert_eq!(footage(&root.join("Lantern S1")), was);
 }

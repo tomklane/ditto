@@ -1,6 +1,7 @@
 //! Talks to DaVinci Resolve through small scripts, run with the Python that ships inside Resolve
 //! 21.1 and later.
 
+use crate::catalog::Catalog;
 use crate::disk;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
@@ -10,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const EXPORT: &str = include_str!("../scripts/resolve_export.py");
+const CLIPS: &str = include_str!("../scripts/resolve_clips.py");
 const RELINK: &str = include_str!("../scripts/resolve_relink.py");
 
 /// The folder name Resolve projects get on a backup drive.
@@ -114,6 +116,10 @@ fn run(
         Some("library") => bail!(
             "Resolve now has the library \"{}\" open. Press Add Resolve projects again to see its projects",
             v["library"].as_str().unwrap_or_default()
+        ),
+                Some("other") => bail!(
+            "Open \"{}\" in Resolve first. DITTO doesn't open it for you, because that would close what you're working on",
+            v["project"].as_str().unwrap_or_default()
         ),
         Some("import") => bail!("Resolve couldn't import that project file"),
         Some(e) => bail!("{e}"),
@@ -295,6 +301,148 @@ fn place(file: &Path, dir: &Path, replace: bool) -> Result<PathBuf> {
         return Err(e);
     }
     Ok(to)
+}
+
+/// A project DITTO has seen in Resolve, whether or not Resolve is open now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Known {
+    pub library: String,
+    pub key: String,
+    pub name: String,
+    pub changed: i64,
+    /// Its project folder on this computer, or empty.
+    pub folder: String,
+    /// The `changed` of the version that was archived, or 0.
+    pub archived: i64,
+    /// That backup was read back right away.
+    pub verified: bool,
+}
+
+impl Catalog {
+    pub fn resolve_projects(&self) -> Result<Vec<Known>> {
+        let mut st = self.db.prepare(
+            "SELECT library,key,name,changed,folder,archived,verified FROM resolve_projects
+             ORDER BY changed DESC, name",
+        )?;
+        let v = st
+            .query_map([], |r| {
+                Ok(Known {
+                    library: r.get(0)?,
+                    key: r.get(1)?,
+                    name: r.get(2)?,
+                    changed: r.get(3)?,
+                    folder: r.get(4)?,
+                    archived: r.get(5)?,
+                    verified: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }
+
+    /// Takes in a fresh list. Links and archive dates are kept; projects that are gone from the
+    /// library stay only if they were linked or archived.
+    pub fn resolve_seen(&mut self, l: &Library) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for p in &l.projects {
+            tx.execute(
+                "INSERT INTO resolve_projects(library,key,name,changed) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(library,key) DO UPDATE SET name=?3, changed=?4",
+                rusqlite::params![l.name, p.key, p.name, p.changed],
+            )?;
+        }
+        if l.failed.is_empty() {
+            let here: std::collections::HashSet<&str> =
+                l.projects.iter().map(|p| p.key.as_str()).collect();
+            let old: Vec<String> = tx
+                .prepare(
+                    "SELECT key FROM resolve_projects WHERE library=?1 AND folder='' AND archived=0",
+                )?
+                .query_map([&l.name], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for k in old.iter().filter(|k| !here.contains(k.as_str())) {
+                tx.execute(
+                    "DELETE FROM resolve_projects WHERE library=?1 AND key=?2",
+                    [&l.name, k],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// An empty folder takes the link away. Another folder has its own archive to make.
+    pub fn resolve_link(&self, library: &str, key: &str, folder: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE resolve_projects SET archived=CASE WHEN folder=?3 THEN archived ELSE 0 END,
+             folder=?3 WHERE library=?1 AND key=?2",
+            [library, key, folder],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolve_archived(&self, k: &Known, verified: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE resolve_projects SET archived=MAX(?3,1), verified=?4 WHERE library=?1 AND key=?2",
+            rusqlite::params![k.library, k.key, k.changed, verified],
+        )?;
+        Ok(())
+    }
+}
+
+/// The folder whose name has the most in common with a project's, if any has.
+pub fn guess<'a>(name: &str, folders: &[&'a str]) -> Option<&'a str> {
+    let words = |s: &str| -> std::collections::HashSet<String> {
+        s.to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| {
+                w.len() > 1
+                    && !w.chars().all(|c| c.is_ascii_digit())
+                    && ![
+                        "the", "final", "grade", "color", "colour", "conform", "project",
+                    ]
+                    .contains(w)
+            })
+            .map(String::from)
+            .collect()
+    };
+    let want = words(name);
+    let mut v: Vec<(usize, &str)> = folders
+        .iter()
+        .map(|f| (words(f).intersection(&want).count(), *f))
+        .filter(|(n, _)| *n > 0 && *n * 2 >= want.len())
+        .collect();
+    v.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    match v.as_slice() {
+        [a, b, ..] if a.0 == b.0 => None,
+        [a, ..] => Some(a.1),
+        [] => None,
+    }
+}
+
+/// Files a project uses, and which of them are somewhere else than its folder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Footage {
+    pub clips: u64,
+    pub outside: Vec<String>,
+    pub offline: Vec<String>,
+}
+
+/// Looks at the clips of the project that's open in Resolve. It never opens another one, because
+/// that would close what you're working on.
+pub fn footage(name: &str, folder: &Path, cancel: &AtomicBool) -> Result<Footage> {
+    let v = run(
+        CLIPS,
+        "resolve_clips",
+        &json!({ "project": name, "root": folder }),
+        &mut |_| {},
+        cancel,
+    )?;
+    Ok(Footage {
+        clips: v["clips"].as_u64().unwrap_or(0),
+        outside: strings(&v["outside"]),
+        offline: strings(&v["offline"]),
+    })
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

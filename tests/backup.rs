@@ -72,8 +72,8 @@ fn both_copies_match_and_the_original_is_untouched() {
     for d in ["Backup19 A", "Backup19 B"] {
         let root = t.drive(d);
         assert_eq!(
-            contents(&src),
-            contents(&root.join("2026-12_acme_harbor")),
+            footage(&src),
+            footage(&root.join("2026-12_acme_harbor")),
             "{d}"
         );
         assert!(root.join("2026-12_acme_harbor/11_exports/final").is_dir());
@@ -156,8 +156,8 @@ fn a_copy_damaged_on_its_way_is_caught_and_made_again() {
         "{r:#?}"
     );
     assert_eq!(
-        contents(&src),
-        contents(&t.drive("Backup19 B").join("2026-12_acme_harbor"))
+        footage(&src),
+        footage(&t.drive("Backup19 B").join("2026-12_acme_harbor"))
     );
 }
 
@@ -257,7 +257,7 @@ fn an_unplugged_drive_stops_and_nothing_is_written_where_it_was() {
     move_all(&away, &gone);
     let r = go(&t, &src, &["Backup19 A"], None).unwrap();
     assert!(r.complete(&r.drives[0]), "{r:#?}");
-    assert_eq!(contents(&src), contents(&gone.join("2026-12_acme_harbor")));
+    assert_eq!(footage(&src), footage(&gone.join("2026-12_acme_harbor")));
 }
 
 #[test]

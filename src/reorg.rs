@@ -702,6 +702,11 @@ pub fn moves(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Vec<(String, Stri
             ));
         }
     }
+    // Somebody else's hash list stays at the top of the project.
+    let list = join(&plan.project, crate::mhl::FOLDER);
+    if tree.iter().any(|(e, p)| e.kind == DIR && *p == list) {
+        out.push((list, join(&plan.new_name, crate::mhl::FOLDER)));
+    }
     // Standard folders first, then what goes in them.
     out.sort_by_key(|(_, n)| n.len());
     out.extend(inside);
@@ -1043,6 +1048,8 @@ pub fn apply(
     // Whatever happened, the index follows the disk.
     crate::backup::rescan(&mut cat, drive, vol)?;
     r?;
+    crate::mhl::after_move(&cat, drive, &vol.mount, &plan.project, &plan.new_name)?;
+    crate::backup::rescan(&mut cat, drive, vol)?;
     cat.log(
         "Reorganized",
         &format!("{} on {} as {}", plan.project, d.name, plan.new_name),
@@ -1398,6 +1405,8 @@ pub fn undo(
     remove_empty_new(vol, &list);
     crate::backup::rescan(&mut cat, drive, vol)?;
     res.context("One move failed. The rest can still be undone")?;
+    crate::mhl::after_move(&cat, drive, &vol.mount, &r.plan.new_name, &r.plan.project)?;
+    crate::backup::rescan(&mut cat, drive, vol)?;
     cat.log("Undone", &format!("{} on {}", r.plan.project, d.name))?;
     recheck(
         &mut cat,

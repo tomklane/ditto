@@ -185,6 +185,7 @@ fn list(item: &Path, cancel: &AtomicBool) -> Result<Listing> {
         }
     }
     let mut files = 0u64;
+    let mut ours: HashMap<PathBuf, bool> = HashMap::new();
     for e in walkdir::WalkDir::new(item).follow_links(false) {
         if cancel.load(Ordering::Relaxed) {
             bail!("Stopped");
@@ -205,7 +206,12 @@ fn list(item: &Path, cancel: &AtomicBool) -> Result<Listing> {
                     .push((rel, "This folder belongs to DITTO".into()));
             }
         } else if e.file_type().is_file() {
-            if scan::is_junk(&name) || (name.starts_with("._") && is_apple_double(e.path())) {
+            let dir = e.path().parent().unwrap_or(item).to_path_buf();
+            let list = *ours
+                .entry(dir)
+                .or_insert_with_key(|d| d != item && crate::mhl::is_ours(d));
+            if list || scan::is_junk(&name) || (name.starts_with("._") && is_apple_double(e.path()))
+            {
                 out.junk.push(e.path().to_path_buf());
             } else if scan::is_system_file(&name) {
                 out.locked

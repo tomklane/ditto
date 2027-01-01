@@ -14,7 +14,7 @@ pub type Hash = [u8; 16];
 /// In place of the time of a check: this copy was written but never read back. Its fingerprint
 /// is the original's, so it says what the copy should be, not what it is.
 pub const UNREAD: i64 = -1;
-const SCHEMA: i32 = 3;
+const SCHEMA: i32 = 4;
 /// Files smaller than this aren't listed as duplicates.
 pub const MIN_DUPLICATE: u64 = 1_000_000;
 
@@ -226,6 +226,15 @@ pub struct Todo {
     pub checked: i64,
 }
 
+/// Projects in Resolve's libraries, and the folder each one belongs to.
+const UPGRADE_4: &str = "
+    CREATE TABLE resolve_projects(
+        library TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL,
+        changed INTEGER NOT NULL DEFAULT 0, folder TEXT NOT NULL DEFAULT '',
+        archived INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(library, key)) WITHOUT ROWID;
+    PRAGMA user_version = 4;";
+
 /// `content` is the same for two folders with the same files, however they're arranged.
 const UPGRADE_3: &str = "
     ALTER TABLE entries ADD COLUMN content BLOB;
@@ -356,7 +365,7 @@ impl Catalog {
             // Another window may be doing the same upgrade; the lock makes one of them wait.
             cat.db.execute_batch("BEGIN IMMEDIATE")?;
             let v: i32 = cat.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            let steps = [(2, UPGRADE_2), (3, UPGRADE_3)];
+            let steps = [(2, UPGRADE_2), (3, UPGRADE_3), (4, UPGRADE_4)];
             let r = steps
                 .iter()
                 .filter(|(n, _)| v < *n)
@@ -902,10 +911,7 @@ impl Catalog {
                         (h, x.digest128())
                     })
                 };
-                if e.kind == DIR && e.name == crate::mhl::FOLDER {
-                    // A hash list describes the project. It isn't part of it.
-                    continue;
-                }
+
                 if let Some(p) = e.parent {
                     let slot = kids.entry(p).or_insert_with(|| Some(Default::default()));
                     match (mine, slot.as_mut()) {

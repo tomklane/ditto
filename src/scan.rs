@@ -273,7 +273,9 @@ impl Walker<'_> {
             } else if meta.is_dir() {
                 // Files waiting to be erased must never look like a backup.
                 if name == HOLD_DIR
-                    || (parent.is_none() && (is_system_dir(&name) || name == OWN_DIR))
+                                        || (parent.is_none() && (is_system_dir(&name) || name == OWN_DIR))
+                    // The list DITTO left here describes these files. It isn't one of them.
+                    || crate::mhl::is_ours(&path.join(&name))
                 {
                     continue;
                 }
@@ -338,7 +340,6 @@ impl Walker<'_> {
             t.files += sub.files;
             t.newest = t.newest.max(n.mtime);
             match sub.sig {
-                Some(_) if name == crate::mhl::FOLDER => {}
                 Some(s) => parts.push((name, DIR, sub.size, s)),
                 None => t.incomplete = true,
             }

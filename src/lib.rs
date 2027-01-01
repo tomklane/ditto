@@ -19,6 +19,7 @@ pub mod scan;
 pub mod sheet;
 pub mod signing;
 pub mod sort;
+pub mod standing;
 pub mod update;
 pub mod util;
 pub mod volumes;

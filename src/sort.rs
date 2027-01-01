@@ -49,6 +49,9 @@ impl Sorted {
     pub fn folder(&self) -> PathBuf {
         self.base.join(&self.plan.new_name)
     }
+    fn downloads(&self) -> PathBuf {
+        self.folder().join(self.plan.shown(reorg::DOWNLOADS))
+    }
     pub fn was(&self) -> PathBuf {
         self.base.join(&self.plan.project)
     }
@@ -232,6 +235,9 @@ pub fn apply(
         return Err(e);
     }
     reorg::tidy(&vol, &plan.project, &done.moves);
+    let _ = carry(&done.was(), &done.folder());
+    // Somewhere for new files to land. Not having it does no harm.
+    let _ = fs::create_dir(done.downloads());
     rescan(catalog, around.drives, base)?;
     // Every file has to be in its new place, with the size it had.
     let mut lost = Vec::new();
@@ -294,6 +300,9 @@ pub fn undo(
             bail!("Nothing was moved. There is something new at {old}");
         }
     }
+    let _ = carry(&s.folder(), &s.was());
+    // Only if it's still empty.
+    let _ = fs::remove_dir(s.downloads());
     for (old, new) in s.moves.iter().rev() {
         *progress.now.lock().unwrap() = format!("Moving {new}");
         let f = s.frames.get(old);
@@ -307,6 +316,17 @@ pub fn undo(
     rescan(catalog, mounted, &s.base)?;
     Catalog::open(catalog)?.log("Undone", &format!("Sorting of {}", s.was().display()))?;
     Ok(s.was())
+}
+
+/// A list DITTO made isn't in any plan, so it's brought along.
+fn carry(from: &Path, to: &Path) -> Result<()> {
+    let list = from.join(crate::mhl::FOLDER);
+    if from != to && crate::mhl::is_ours(&list) {
+        fs::create_dir_all(to)?;
+        disk::move_new(&list, &to.join(crate::mhl::FOLDER))?;
+        let _ = fs::remove_dir(from);
+    }
+    Ok(())
 }
 
 /// If the folder is on an indexed drive, the index follows.

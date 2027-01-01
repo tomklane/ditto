@@ -6,7 +6,8 @@ use ditto::backup::{self, Backup, Report, Target};
 use ditto::catalog::{Role, UNREAD};
 use ditto::delete::{self, Cleared};
 use ditto::jobs::{run_check, run_verify, Outcome};
-use ditto::{mhl, pair, reorg};
+use ditto::standing::{self, Status};
+use ditto::{mhl, pair, reorg, resolve};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -652,4 +653,86 @@ fn turnovers_downloads_and_own_names() {
         plan.names.insert(extra.clone(), bad.into());
         assert!(reorg::moves(&cat, d, &plan).is_err(), "{bad:?}");
     }
+}
+
+// ----- the index ------------------------------------------------------------------------------
+
+#[test]
+fn the_index_says_what_a_delete_would() {
+    let (t, p) = start();
+    let status = |d: &str, path: &str| {
+        let cat = t.cat();
+        let all = standing::all(&cat).unwrap();
+        let e = cat.entry_at(t.id(d), path).unwrap().unwrap();
+        all.get(&e.id).copied().unwrap_or_default().status()
+    };
+    let w = |f: &str| status("work", f);
+    assert_eq!(w("Lantern S1"), Status::Nothing);
+    back_up(&t, &p, &[A, B], false);
+    assert_eq!(w("Lantern S1"), Status::Waiting);
+    verify(&t, A);
+    assert_eq!(w("Lantern S1/notes.txt"), Status::Waiting);
+    verify(&t, B);
+    assert_eq!(w("Lantern S1"), Status::Both);
+    assert_eq!(status(A, "Lantern S1"), Status::Both);
+    put(&p, "cam/new.mov", &big(9, 5000));
+    t.scan("work");
+    assert_eq!(w("Lantern S1"), Status::Partly);
+    assert_eq!(w("Lantern S1/cam/new.mov"), Status::Nothing);
+    assert_eq!(w("Lantern S1/audio"), Status::Both);
+    // A found drive with a copy under another name that nobody has read yet.
+    put(&t.drive("Found"), "old/renamed.mov", &big(9, 5000));
+    t.scan("Found");
+    assert_eq!(w("Lantern S1/cam/new.mov"), Status::Unread);
+    clear(&t, &p, false).unwrap();
+    assert_eq!(status(A, "Lantern S1/notes.txt"), Status::Archive);
+    // An error on one drive takes its copies out of the count, here and in a delete.
+    t.cat()
+        .set_problems(t.id(A), "check", &[("x".into(), "bad".into())])
+        .unwrap();
+    assert_eq!(status(B, "Lantern S1/notes.txt"), Status::One);
+}
+
+#[test]
+fn resolve_projects_keep_their_links() {
+    let t = T::new();
+    let mut cat = t.cat();
+    let project = |k: &str, changed| resolve::Project {
+        key: k.into(),
+        name: k.into(),
+        changed,
+        ..Default::default()
+    };
+    let lib = |v: Vec<resolve::Project>| resolve::Library {
+        name: "Color".into(),
+        projects: v,
+        failed: vec![],
+    };
+    cat.resolve_seen(&lib(vec![project("a", 5), project("b", 6)]))
+        .unwrap();
+    cat.resolve_link("Color", "a", "/work/A").unwrap();
+    let k = cat
+        .resolve_projects()
+        .unwrap()
+        .into_iter()
+        .find(|k| k.key == "a")
+        .unwrap();
+    cat.resolve_archived(&k, true).unwrap();
+    cat.resolve_seen(&lib(vec![project("a", 9), project("c", 7)]))
+        .unwrap();
+    let v = cat.resolve_projects().unwrap();
+    let keys: Vec<&str> = v.iter().map(|k| k.key.as_str()).collect();
+    assert_eq!(keys, ["a", "c"]);
+    assert_eq!(
+        (v[0].folder.as_str(), v[0].archived, v[0].changed),
+        ("/work/A", 5, 9)
+    );
+    cat.resolve_link("Color", "a", "/work/B").unwrap();
+    assert_eq!(cat.resolve_projects().unwrap()[0].archived, 0);
+    let folders = ["Harbor Coffee spot", "Lantern S1", "Museum loop"];
+    assert_eq!(
+        resolve::guess("Harbor_Coffee_color_v3", &folders),
+        Some("Harbor Coffee spot")
+    );
+    assert_eq!(resolve::guess("LUT tests", &folders), None);
 }

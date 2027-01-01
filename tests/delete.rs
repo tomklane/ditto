@@ -112,8 +112,8 @@ fn refused(t: &T, item: &Path, mounted: &[(i64, Volume)], why: &str) {
 fn a_backed_up_project_can_be_held_put_back_and_erased() {
     let (t, src) = setup();
     let all = t.mounted();
-    let before = contents(&src);
-    let a = contents(&t.drive("Backup19 A").join(P));
+    let before = footage(&src);
+    let a = footage(&t.drive("Backup19 A").join(P));
 
     let v = review(&t, &[&src], &all);
     assert!(v[0].safe(), "{:#?}", v[0].locked);
@@ -124,7 +124,7 @@ fn a_backed_up_project_can_be_held_put_back_and_erased() {
     let h = &t.cat().holds().unwrap()[0];
     assert_eq!(h.files, 16);
     delete::put_back(&t.db(), &h.id, &all).unwrap();
-    assert_eq!(contents(&src), before);
+    assert_eq!(footage(&src), before);
     assert!(!t.drive("work").join(HOLD_DIR).exists());
     assert!(t.cat().holds().unwrap().is_empty());
 
@@ -134,8 +134,8 @@ fn a_backed_up_project_can_be_held_put_back_and_erased() {
     assert!(!src.exists() && !t.drive("work").join(HOLD_DIR).exists());
     assert!(t.cat().holds().unwrap().is_empty());
     // The backups are exactly as they were, and there's a record of what went.
-    assert_eq!(contents(&t.drive("Backup19 A").join(P)), a);
-    assert_eq!(contents(&t.drive("Backup19 B").join(P)), a);
+    assert_eq!(footage(&t.drive("Backup19 A").join(P)), a);
+    assert_eq!(footage(&t.drive("Backup19 B").join(P)), a);
     assert_eq!(
         fs::read_dir(t.dir.path().join("home/deleted"))
             .unwrap()
@@ -320,7 +320,7 @@ fn erasing_stops_if_a_backup_went_bad() {
     let all = t.mounted();
     hold(&t, &[&src], &all).unwrap();
     let held = t.cat().holds().unwrap()[0].folder(&all).unwrap().join(P);
-    let before = contents(&held);
+    let before = footage(&held);
     // The copy on A rots: same size, same date, other contents.
     let f = t
         .drive("Backup19 A")
@@ -332,7 +332,7 @@ fn erasing_stops_if_a_backup_went_bad() {
     let e = format!("{:#}", erase(&t, &only(&t, &["Backup19 A"])).unwrap_err());
     assert!(e.contains("no longer matches"), "{e}");
     // Not one file went, not even the ones that were fine.
-    assert_eq!(contents(&held), before);
+    assert_eq!(footage(&held), before);
 }
 
 #[test]
@@ -341,11 +341,11 @@ fn erasing_stops_if_the_held_files_changed() {
     let all = t.mounted();
     hold(&t, &[&src], &all).unwrap();
     let held = t.cat().holds().unwrap()[0].folder(&all).unwrap().join(P);
-    let n = contents(&held).len();
+    let n = footage(&held).len();
     // Something new was put in there.
     put(&held, "precious.mov", b"only copy");
     assert!(format!("{:#}", erase(&t, &all).unwrap_err()).contains("precious.mov"));
-    assert_eq!(contents(&held).len(), n + 1);
+    assert_eq!(footage(&held).len(), n + 1);
     fs::remove_file(held.join("precious.mov")).unwrap();
     // Contents changed, with the same size and date.
     let f = held.join("01_cam_orig/A001/clip2.mov");
@@ -353,7 +353,7 @@ fn erasing_stops_if_the_held_files_changed() {
     flip(&f, 10);
     set_time(&f, when);
     assert!(format!("{:#}", erase(&t, &all).unwrap_err()).contains("isn't what it was"));
-    assert_eq!(contents(&held).len(), n);
+    assert_eq!(footage(&held).len(), n);
 }
 
 #[test]
@@ -391,7 +391,7 @@ fn a_locked_folder_offers_the_parts_that_are_safe() {
     let parts: Vec<&Path> = v[0].safe_inside.iter().map(|p| p.as_path()).collect();
     hold(&t, &parts, &all).unwrap();
     erase(&t, &all).unwrap();
-    assert_eq!(contents(&src).len(), 1);
+    assert_eq!(footage(&src).len(), 1);
     assert!(src.join("01_cam_orig/A001/new.mov").exists());
 }
 
@@ -403,7 +403,7 @@ fn putting_back_never_replaces_something_new() {
     put(&src, "new.txt", b"new");
     let id = t.cat().holds().unwrap()[0].id.clone();
     assert!(delete::put_back(&t.db(), &id, &all).is_err());
-    assert_eq!(contents(&src).len(), 1);
+    assert_eq!(footage(&src).len(), 1);
     assert_eq!(t.cat().holds().unwrap().len(), 1);
 }
 

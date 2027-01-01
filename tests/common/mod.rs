@@ -214,3 +214,11 @@ impl T {
             .collect()
     }
 }
+
+/// The contents without the hash list a backup leaves in each project.
+pub fn footage(root: &Path) -> BTreeMap<String, u128> {
+    contents(root)
+        .into_iter()
+        .filter(|(p, _)| !p.split('/').any(|x| x == ditto::mhl::FOLDER))
+        .collect()
+}

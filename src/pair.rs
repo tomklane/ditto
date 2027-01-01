@@ -5,7 +5,7 @@
 
 use crate::backup::{self, Backup, Report, Target};
 use crate::catalog::{same_time, Catalog, Entry, Hash, Role};
-use crate::mhl;
+
 use crate::safety::{self, files_of, path_key};
 use crate::scan::{self, join, Progress, Seq, DIR, FILE, LINK, SEQUENCE};
 use crate::volumes::Volume;
@@ -62,16 +62,11 @@ impl Item {
     }
 }
 
-/// A hash list describes its project; it isn't part of what's compared.
-fn is_list(path: &str) -> bool {
-    path.split('/').nth(1) == Some(mhl::FOLDER)
-}
-
 pub fn items_of(cat: &Catalog, drive: i64) -> Result<Vec<Item>> {
     Ok(cat
         .paths(drive)?
         .into_iter()
-        .filter(|(e, p)| (e.kind == FILE || e.kind == SEQUENCE) && !is_list(p))
+        .filter(|(e, _)| e.kind == FILE || e.kind == SEQUENCE)
         .map(|(e, p)| Item::from(e, p))
         .collect())
 }
