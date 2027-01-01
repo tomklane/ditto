@@ -103,7 +103,7 @@ impl Held {
     }
 }
 
-fn mtime_of(m: &fs::Metadata) -> i64 {
+pub(crate) fn mtime_of(m: &fs::Metadata) -> i64 {
     m.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())

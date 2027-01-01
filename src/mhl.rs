@@ -6,6 +6,7 @@
 use crate::backup::{Original, Target};
 use crate::catalog::{Catalog, UNREAD};
 use crate::disk::{self, Buf, OWN_DIR};
+use crate::reorg::Sorted;
 use crate::scan::Progress;
 use crate::util::now;
 use anyhow::{bail, Context, Result};
@@ -226,8 +227,8 @@ pub fn after_backup(cat: &Catalog, t: &Target, files: &[Original], stamp: &str) 
 }
 
 /// After a project was reorganized its files have new paths. The list DITTO made before goes to
-/// DITTO's own folder, and a new one is made from the hashes it has.
-pub fn after_move(cat: &Catalog, drive: i64, mount: &Path, was: &str, project: &str) -> Result<()> {
+/// DITTO's own folder, and a new one says where everything is now.
+pub fn after_move(mount: &Path, was: &str, project: &str, to: &Sorted) -> Result<()> {
     let Some(dir) = [was, project]
         .iter()
         .map(|p| mount.join(p).join(FOLDER))
@@ -235,44 +236,34 @@ pub fn after_move(cat: &Catalog, drive: i64, mount: &Path, was: &str, project: &
     else {
         return Ok(());
     };
+    let mut all: BTreeMap<String, Listed> = BTreeMap::new();
+    for (n, _) in read_chain(&dir.join(CHAIN))? {
+        for l in parse(&fs::read_to_string(dir.join(n))?)?.files {
+            all.insert(l.path.clone(), l);
+        }
+    }
     let mut lines = Vec::new();
-    for (e, p) in cat.tree(drive, project)? {
-        let Some(path) = p.strip_prefix(&format!("{project}/")) else {
+    for l in all.into_values() {
+        let p = to.place(&format!("{was}/{}", l.path));
+        let (Some(path), Some((_, h))) = (p.strip_prefix(&format!("{project}/")), &l.hash) else {
             continue;
         };
-        if path.split('/').next() == Some(FOLDER) || e.kind == crate::scan::DIR {
+        let Ok(m) = fs::metadata(mount.join(&p)) else {
             continue;
-        }
-        for (path, r) in match &e.seq {
-            None => vec![(path.to_string(), cat.read_file(drive, &p)?)],
-            Some(q) => {
-                let up = |p: &str| p[..p.len() - e.name.len()].to_string();
-                let mut v = Vec::new();
-                for n in q.first..=q.last {
-                    if let Some(f) = q.frame_name(&e.name, n) {
-                        let r = cat.read_file(drive, &format!("{}{f}", up(&p)))?;
-                        if r.is_some() {
-                            v.push((format!("{}{f}", up(path)), r));
-                        }
-                    }
-                }
-                v
-            }
-        } {
-            if let Some(r) = r.filter(|r| r.checked != 0) {
-                lines.push(Line {
-                    path,
-                    size: r.size,
-                    mtime: r.mtime,
-                    hash: r.hash,
-                });
-            }
+        };
+        if let Some(hash) = disk::unhex(h).and_then(|h| h.try_into().ok()) {
+            lines.push(Line {
+                path: path.into(),
+                size: l.size.unwrap_or(m.len()),
+                mtime: crate::delete::mtime_of(&m),
+                hash,
+            });
         }
     }
     let old = mount
         .join(OWN_DIR)
         .join("mhl")
-        .join(format!("{}_{project}", now()));
+        .join(format!("{}_{}_{was}", now(), disk::new_id()));
     fs::create_dir_all(old.parent().unwrap())?;
     disk::move_new(&dir, &old)?;
     // Only if nothing else is left in it.

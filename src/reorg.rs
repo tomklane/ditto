@@ -869,24 +869,30 @@ impl Sorted {
 pub fn sorted(cat: &Catalog, drive: i64, plan: &Plan) -> Result<Sorted> {
     let list = moves(cat, drive, plan)?;
     let frames = frames_of(cat, drive, &list, false)?;
+    Ok(places(&plan.project, &plan.new_name, &list, &frames, false))
+}
+
+/// Where everything in a list of moves ends up. `back` is for undoing them.
+fn places(was: &str, new: &str, list: &[(String, String)], frames: &Frames, back: bool) -> Sorted {
     let mut map = HashMap::new();
-    map.insert(path_key(&plan.project), plan.new_name.clone());
-    for (a, b) in &list {
+    map.insert(path_key(was), new.to_string());
+    for (a, b) in list {
+        let (from, to) = if back { (b, a) } else { (a, b) };
         match frames.get(a) {
             None => {
-                map.insert(path_key(a), b.clone());
+                map.insert(path_key(from), to.clone());
             }
             Some(v) => {
                 for n in v {
-                    map.insert(path_key(&beside(a, n)), beside(b, n));
+                    map.insert(path_key(&beside(from, n)), beside(to, n));
                 }
             }
         }
     }
-    Ok(Sorted {
-        new_name: plan.new_name.clone(),
+    Sorted {
+        new_name: new.to_string(),
         map,
-    })
+    }
 }
 
 /// Lists a project folder, wherever it is, in a small index of its own so it can be sorted before
@@ -1048,7 +1054,12 @@ pub fn apply(
     // Whatever happened, the index follows the disk.
     crate::backup::rescan(&mut cat, drive, vol)?;
     r?;
-    crate::mhl::after_move(&cat, drive, &vol.mount, &plan.project, &plan.new_name)?;
+    crate::mhl::after_move(
+        &vol.mount,
+        &plan.project,
+        &plan.new_name,
+        &places(&plan.project, &plan.new_name, &list, &frames, false),
+    )?;
     crate::backup::rescan(&mut cat, drive, vol)?;
     cat.log(
         "Reorganized",
@@ -1405,7 +1416,12 @@ pub fn undo(
     remove_empty_new(vol, &list);
     crate::backup::rescan(&mut cat, drive, vol)?;
     res.context("One move failed. The rest can still be undone")?;
-    crate::mhl::after_move(&cat, drive, &vol.mount, &r.plan.new_name, &r.plan.project)?;
+    crate::mhl::after_move(
+        &vol.mount,
+        &r.plan.new_name,
+        &r.plan.project,
+        &places(&r.plan.new_name, &r.plan.project, &list, &frames, true),
+    )?;
     crate::backup::rescan(&mut cat, drive, vol)?;
     cat.log("Undone", &format!("{} on {}", r.plan.project, d.name))?;
     recheck(

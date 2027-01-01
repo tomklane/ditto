@@ -664,7 +664,7 @@ fn the_index_says_what_a_delete_would() {
         let cat = t.cat();
         let all = standing::all(&cat).unwrap();
         let e = cat.entry_at(t.id(d), path).unwrap().unwrap();
-        all.get(&e.id).copied().unwrap_or_default().status()
+        all.get(e.id).status()
     };
     let w = |f: &str| status("work", f);
     assert_eq!(w("Lantern S1"), Status::Nothing);
@@ -691,6 +691,45 @@ fn the_index_says_what_a_delete_would() {
         .set_problems(t.id(A), "check", &[("x".into(), "bad".into())])
         .unwrap();
     assert_eq!(status(B, "Lantern S1/notes.txt"), Status::One);
+}
+
+#[test]
+fn pairs_are_named_together() {
+    let n = ["Backup9 A", "Backup9 B", "Backup10 A", "WORK SSD"];
+    assert_eq!(standing::short(&n), "Backup9 A + B, Backup10 A, WORK SSD");
+}
+
+#[test]
+fn a_list_follows_its_project_when_it_is_reorganized() {
+    let (t, p) = start();
+    back_up(&t, &p, &[A, B], true);
+    let plan = {
+        let mut plan = reorg::propose(&t.cat(), t.id(A), "Lantern S1").unwrap();
+        for u in plan.units.iter_mut().filter(|u| u.to.is_none()) {
+            u.to = Some("12_documents".into());
+        }
+        plan
+    };
+    let go = |undo: bool| {
+        let (db, id, v) = (t.db(), t.id(A), t.vol(A));
+        let (p, n, c) = Default::default();
+        if undo {
+            reorg::undo(&db, "abc", id, &v, &p, &n, &c).unwrap()
+        } else {
+            reorg::apply(&db, "abc", &plan, id, &v, &p, &n, &c).unwrap()
+        }
+    };
+    let good = |name: &str| {
+        let on = t.drive(A).join(name);
+        let c = mhl::check(&on, &Default::default(), &AtomicU64::new(0), &no()).unwrap();
+        assert_eq!((c.lists, c.good, c.bad.len()), (1, 16, 0), "{c:?}");
+    };
+    go(false);
+    good(&plan.new_name);
+    assert!(!t.drive(A).join("Lantern S1").exists());
+    go(true);
+    good("Lantern S1");
+    assert!(!t.drive(A).join(&plan.new_name).exists());
 }
 
 #[test]

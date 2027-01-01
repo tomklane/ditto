@@ -17,6 +17,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(108, 190, 196);
 pub const GOOD: Color32 = Color32::from_rgb(136, 190, 120);
 pub const WARN: Color32 = Color32::from_rgb(228, 176, 98);
 pub const BAD: Color32 = Color32::from_rgb(230, 124, 112);
+pub const PART: Color32 = Color32::from_rgb(201, 163, 230);
 
 pub fn strong() -> FontFamily {
     FontFamily::Name("strong".into())
@@ -46,15 +47,15 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|s| {
         s.text_styles = [
-            (TextStyle::Heading, FontId::new(21.0, strong())),
-            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Heading, FontId::new(24.0, strong())),
+            (TextStyle::Body, FontId::new(15.0, FontFamily::Proportional)),
             (
                 TextStyle::Button,
-                FontId::new(14.0, FontFamily::Proportional),
+                FontId::new(15.0, FontFamily::Proportional),
             ),
             (
                 TextStyle::Small,
-                FontId::new(12.5, FontFamily::Proportional),
+                FontId::new(13.5, FontFamily::Proportional),
             ),
             (
                 TextStyle::Monospace,
@@ -63,8 +64,8 @@ pub fn apply(ctx: &egui::Context) {
         ]
         .into();
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        s.spacing.button_padding = egui::vec2(11.0, 5.0);
-        s.spacing.interact_size.y = 26.0;
+        s.spacing.button_padding = egui::vec2(13.0, 7.0);
+        s.spacing.interact_size.y = 30.0;
         s.spacing.window_margin = egui::Margin::same(20);
         s.interaction.selectable_labels = false;
         let v = &mut s.visuals;
@@ -78,7 +79,7 @@ pub fn apply(ctx: &egui::Context) {
         v.hyperlink_color = ACCENT;
         v.selection.bg_fill = SELECTED;
         v.selection.stroke = Stroke::new(1.0, ACCENT);
-        let r = CornerRadius::same(4);
+        let r = CornerRadius::same(7);
         for w in [
             &mut v.widgets.noninteractive,
             &mut v.widgets.inactive,

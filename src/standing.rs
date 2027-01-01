@@ -84,6 +84,8 @@ pub struct Tally {
     pub none: u64,
     /// On a drive that isn't a backup.
     pub work: bool,
+    /// Every drive that has any of it, as bits in the order of [`Standing::drives`].
+    pub on: u128,
 }
 
 impl Tally {
@@ -95,6 +97,7 @@ impl Tally {
         self.unread += o.unread;
         self.none += o.none;
         self.work |= o.work;
+        self.on |= o.on;
     }
 
     pub fn status(&self) -> Status {
@@ -115,13 +118,70 @@ impl Tally {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct Standing {
+    pub tally: HashMap<i64, Tally>,
+    /// (id, name)
+    pub drives: Vec<(i64, String)>,
+}
+
+impl Standing {
+    pub fn get(&self, entry: i64) -> Tally {
+        self.tally.get(&entry).copied().unwrap_or_default()
+    }
+
+    pub fn bit(&self, drive: i64) -> u128 {
+        match self.drives.iter().position(|d| d.0 == drive) {
+            Some(i) if i < 128 => 1 << i,
+            _ => 0,
+        }
+    }
+
+    pub fn names(&self, on: u128) -> Vec<&str> {
+        self.drives
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < 128 && on & (1 << i) != 0)
+            .map(|(_, d)| d.1.as_str())
+            .collect()
+    }
+}
+
+/// "Backup19 A" and "Backup19 B" → "Backup19 A + B"
+pub fn short(names: &[&str]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut done: HashSet<&str> = HashSet::new();
+    for n in names {
+        if !done.insert(n) {
+            continue;
+        }
+        let other = crate::util::other_of_pair(n);
+        let pair = names.iter().find(|x| {
+            !done.contains(*x) && other.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(x))
+        });
+        match pair {
+            Some(p) => {
+                done.insert(p);
+                out.push(format!("{n} + {}", p.rsplit(' ').next().unwrap_or(p)));
+            }
+            None => out.push(n.to_string()),
+        }
+    }
+    out.join(", ")
+}
+
 /// How every file and folder in the index stands.
-pub fn all(cat: &Catalog) -> Result<HashMap<i64, Tally>> {
+pub fn all(cat: &Catalog) -> Result<Standing> {
     at(cat, now())
 }
 
-pub fn at(cat: &Catalog, now: i64) -> Result<HashMap<i64, Tally>> {
+pub fn at(cat: &Catalog, now: i64) -> Result<Standing> {
+    let mut names = Standing::default();
     let drives: HashMap<i64, _> = cat.drives()?.into_iter().map(|d| (d.id, d)).collect();
+    names.drives = drives.values().map(|d| (d.id, d.name.clone())).collect();
+    names
+        .drives
+        .sort_by_cached_key(|d| crate::catalog::natural(&d.1));
     let mut trusted: HashSet<i64> = HashSet::new();
     for d in drives.values() {
         if d.role == Role::Backup
@@ -138,6 +198,7 @@ pub fn at(cat: &Catalog, now: i64) -> Result<HashMap<i64, Tally>> {
         good: Vec<i64>,
         waiting: bool,
         work: bool,
+        on: u128,
     }
     let mut groups: HashMap<Key, Group> = HashMap::new();
     // Sizes of files on backup drives that nobody has read: any of them could be a copy.
@@ -149,6 +210,7 @@ pub fn at(cat: &Catalog, now: i64) -> Result<HashMap<i64, Tally>> {
                 match e.hash {
                     Some(h) => {
                         let g = groups.entry((e.kind, e.size, h)).or_default();
+                        g.on |= names.bit(d.id);
                         if d.role != Role::Backup {
                             g.work = true;
                         } else if e.checked == UNREAD {
@@ -198,6 +260,7 @@ pub fn at(cat: &Catalog, now: i64) -> Result<HashMap<i64, Tally>> {
                 _ => t.none = e.files,
             }
             t.work |= g.is_some_and(|g| g.work);
+            t.on = names.bit(e.drive) | g.map_or(0, |g| g.on);
             out.insert(e.id, t);
         }
         let mine = *out.entry(e.id).or_default();
@@ -205,5 +268,6 @@ pub fn at(cat: &Catalog, now: i64) -> Result<HashMap<i64, Tally>> {
             out.entry(p).or_default().add(&mine);
         }
     }
-    Ok(out)
+    names.tally = out;
+    Ok(names)
 }
