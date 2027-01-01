@@ -312,6 +312,11 @@ fn a_quick_compare_finds_what_is_missing_and_copies_it() {
     fs::create_dir_all(b.join("01_cam_orig")).unwrap();
     fs::rename(b.join("cam/A001.mov"), b.join("01_cam_orig/A001.mov")).unwrap();
     assert!(compare(&t).identical());
+    // What a repair left behind is nobody's file.
+    put(&t.drive(B), "FOUND.000/FILE0000.CHK", &big(8, 321));
+    let c = compare(&t);
+    assert!(c.identical(), "{c:?}");
+    assert_eq!(c.pieces, [(0, 0), (1, 321)]);
     // Missing, cut short, and a frame gone.
     fs::remove_file(b.join("cam/A002.mov")).unwrap();
     fs::write(b.join("notes.txt"), b"no").unwrap();

@@ -113,6 +113,9 @@ pub(super) enum Do {
     /// Open the window for the online index.
     Online,
     CheckHealth(Volume),
+    /// What to do about a drive with errors.
+    Fix(i64),
+    CompareTwo(i64, i64),
     /// Read these files on a drive.
     CheckSome(i64, Vec<String>),
     /// Keep this project off it, or show it again.
@@ -483,6 +486,8 @@ impl App {
             }
             Do::Online => self.open_online(),
             Do::CheckHealth(v) => self.check_health(v),
+            Do::Fix(d) => self.open_fix(d),
+            Do::CompareTwo(a, b) => self.compare_two(a, b),
             Do::CheckSome(d, paths) => {
                 let Some((_, v)) = self.plugged().into_iter().find(|(x, _)| *x == d) else {
                     self.say(format!("Plug in {} first", self.drive_name(d)));
@@ -927,6 +932,9 @@ impl App {
         }
         if kind == Kind::Health {
             return self.health_done(o);
+        }
+        if kind == Kind::Repair {
+            return self.repair_done(o);
         }
         if kind == Kind::Online {
             return self.online_done(o);

@@ -543,7 +543,11 @@ impl App {
                     if let Some(n) = &note {
                         wrap(ui, n, if sick { BAD } else { WARN });
                         let on = !self.busy(&v.mount);
-                        if ui
+                        if sick {
+                            if primary(ui, "Fix it…", true).clicked() {
+                                todo.push(Todo::Work(Do::Fix(d.id)));
+                            }
+                        } else if ui
                             .add_enabled(on, egui::Button::new("Check health…"))
                             .clicked()
                         {
@@ -552,10 +556,13 @@ impl App {
                     } else if sick {
                         wrap(
                             ui,
-                            "This drive has shown errors. Its copies don't count until a health \
-                             check and a full verify find nothing wrong.",
+                            "This drive has shown errors, and its copies don't count until it's \
+                             fixed.",
                             BAD,
                         );
+                        if primary(ui, "Fix it…", true).clicked() {
+                            todo.push(Todo::Work(Do::Fix(d.id)));
+                        }
                     }
                     let waiting: u64 = self
                         .work
@@ -747,6 +754,18 @@ impl App {
                         .clicked()
                 {
                     todo.push(Todo::Work(Do::CheckHealth(v.clone())));
+                }
+            }
+            for ((n, s), d) in [(c.pieces[0], a), (c.pieces[1], b)] {
+                if n > 0 {
+                    let t = format!(
+                        "{} also has {}, {}, in FOUND.000. A repair left them there. They aren't \
+                         your files, so they aren't copied.",
+                        d.name,
+                        plural(n, "recovered piece", "recovered pieces"),
+                        size(s)
+                    );
+                    wrap(ui, &t, DIM);
                 }
             }
             for (items, on, from, to, room) in [

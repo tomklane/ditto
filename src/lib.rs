@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod delete;
 pub mod disk;
 pub mod fingerprint;
+pub mod fix;
 pub mod format;
 pub mod health;
 pub mod jobs;

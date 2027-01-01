@@ -538,6 +538,15 @@ impl Catalog {
         Ok(())
     }
 
+    /// When something was last done to this. `start`: how its detail starts.
+    pub fn last_log(&self, what: &str, start: &str) -> Result<Option<i64>> {
+        Ok(self.db.query_row(
+            "SELECT max(at) FROM log WHERE what=?1 AND substr(detail,1,length(?2))=?2",
+            params![what, start],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Newest first: (when, what, detail).
     pub fn log_entries(&self, limit: usize) -> Result<Vec<(i64, String, String)>> {
         let mut st = self

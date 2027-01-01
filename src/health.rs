@@ -473,8 +473,8 @@ fn mend(_: &Path) -> Result<String> {
 /// `FOUND.000` and so on.
 pub fn is_piece(path: &str) -> bool {
     let top = path.split('/').next().unwrap_or_default();
-    let n = top.len();
-    n == 9
+    top.is_ascii()
+        && top.len() == 9
         && top[..6].eq_ignore_ascii_case("FOUND.")
         && top[6..].bytes().all(|b| b.is_ascii_digit())
 }
@@ -660,7 +660,13 @@ mod tests {
         for p in ["FOUND.000", "FOUND.000/FILE0000.CHK", "found.012/a"] {
             assert!(is_piece(p), "{p}");
         }
-        for p in ["FOUND.00", "FOUND.mov", "a/FOUND.000", "Founder00", "ééééé"] {
+        for p in [
+            "FOUND.00",
+            "FOUND.mov",
+            "a/FOUND.000",
+            "Founder00",
+            "FOUNDé00",
+        ] {
             assert!(!is_piece(p), "{p}");
         }
     }

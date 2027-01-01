@@ -26,6 +26,9 @@ fn same(a: &Volume, b: &Volume) -> bool {
 }
 
 impl Watch {
+    pub fn open(&self) -> bool {
+        self.window.is_some()
+    }
     pub fn trouble(&self, mount: &Path) -> Option<&str> {
         self.now.get(mount)?.trouble.first().map(String::as_str)
     }
@@ -73,7 +76,7 @@ impl App {
     }
 
     /// Remembers it, so the drive shows it when it's unplugged too.
-    fn keep_health(&mut self, v: &Volume, h: Health, kind: &str) {
+    pub(super) fn keep_health(&mut self, v: &Volume, h: Health, kind: &str) {
         let known = self.drives.iter().find(|d| d.matches(v)).map(|d| d.id);
         if let Some(d) = known {
             let now: Vec<(String, String)> = h
@@ -91,6 +94,11 @@ impl App {
                 let mut new = self.cat.problems_of(d, kind)? != now;
                 if new {
                     self.cat.set_problems(d, kind, &now)?;
+                }
+                if full {
+                    let name = self.drive_name(d);
+                    let t = if h.good() { "in order" } else { "has errors" };
+                    self.cat.log("Checked health", &format!("{name}: {t}"))?;
                 }
                 // A full check knows more than a quick look.
                 if full && !self.cat.problems_of(d, health::STATUS)?.is_empty() {
@@ -145,6 +153,7 @@ impl App {
             Outcome::Failed(e) => w.result = Some(Err(e.clone())),
             _ => self.health.window = None,
         }
+        self.look_at_fix_again();
         None
     }
 
@@ -153,7 +162,8 @@ impl App {
             return;
         };
         let busy = self.running(Kind::Health);
-        let (mut keep, mut again) = (true, false);
+        let (mut keep, mut again, mut fix) = (true, false, false);
+        let known = self.drives.iter().find(|d| d.matches(&w.vol)).map(|d| d.id);
         let r = egui::Modal::new(egui::Id::unique("health"))
             .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20))
             .show(ctx, |ui| {
@@ -193,7 +203,13 @@ impl App {
                     Some(Ok(h)) => result(ui, h),
                 }
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                                ui.horizontal(|ui| {
+                    if matches!(&w.result, Some(Ok(h)) if !h.good())
+                        && known.is_some()
+                        && super::primary(ui, "What to do next…", !busy).clicked()
+                    {
+                        (keep, fix) = (false, true);
+                    }
                     if ui
                         .add_enabled(!busy, egui::Button::new("Close"))
                         .clicked()
@@ -208,7 +224,9 @@ impl App {
         if r.should_close() && !busy {
             keep = false;
         }
-        if again {
+        if let (true, Some(d)) = (fix, known) {
+            self.open_fix(d);
+        } else if again {
             self.check_health(w.vol);
         } else if keep {
             self.health.window = Some(w);
@@ -251,20 +269,7 @@ fn result(ui: &mut Ui, h: &Health) {
     for t in &h.trouble {
         wrap(ui, t, BAD);
     }
-    if h.files == Some(false) {
-        wrap(
-            ui,
-            if cfg!(windows) {
-                "To repair it: in File Explorer, right-click the drive and choose Properties > \
-                 Tools > Check. A repair can cut damaged files short, so copy first. DITTO never \
-                 repairs a drive by itself."
-            } else {
-                "To repair it: open Disk Utility, choose the drive and press First Aid. A repair \
-                 can cut damaged files short, so copy first. DITTO never repairs a drive by itself."
-            },
-            theme::TEXT,
-        );
-    }
+
     if h.good() {
         wrap(
             ui,

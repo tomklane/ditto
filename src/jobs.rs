@@ -51,6 +51,7 @@ pub enum Kind {
     Online,
     /// Checking a drive itself.
     Health,
+    Repair,
     /// Moving folders on a whole drive, or back.
     Tidy,
 }
@@ -71,6 +72,7 @@ impl Kind {
                 | Kind::Undo
                 | Kind::Format
                 | Kind::Tidy
+                | Kind::Repair
         )
     }
 
@@ -98,6 +100,7 @@ impl Kind {
             Kind::Eject => "Ejecting",
             Kind::Online => "Updating",
             Kind::Health => "Checking the health of",
+            Kind::Repair => "Repairing",
             Kind::Tidy => "Tidying",
         }
     }
@@ -148,6 +151,7 @@ pub enum Outcome {
     Formatted(i64, Volume),
     Ejected,
     Health(Box<crate::health::Health>),
+    Repaired(Box<crate::fix::Repaired>),
     /// (moves, put back)
     Tidied(u64, bool),
     Online(Box<crate::online::Ended>),

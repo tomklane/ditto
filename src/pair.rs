@@ -158,6 +158,9 @@ pub struct Compared {
     pub hidden: [Option<Hidden>; 2],
     /// Free on A and on B.
     pub free: [u64; 2],
+    /// Pieces that a repair left on A and on B: how many, how big. They're nobody's files, so
+    /// they don't make the drives different.
+    pub pieces: [(u64, u64); 2],
 }
 
 impl Compared {
@@ -185,7 +188,20 @@ pub fn compare(
         }
         cat.save_scan(*d, v, &s)?;
     }
-    let (left, right) = (items_of(&cat, a.0)?, items_of(&cat, b.0)?);
+    let mut pieces = [(0, 0); 2];
+    let mut list = |i: usize, d: i64| -> Result<Vec<Item>> {
+        let mut v = items_of(&cat, d)?;
+        v.retain(|x| {
+            let piece = health::is_piece(&x.path);
+            if piece {
+                pieces[i].0 += x.files;
+                pieces[i].1 += x.size;
+            }
+            !piece
+        });
+        Ok(v)
+    };
+    let (left, right) = (list(0, a.0)?, list(1, b.0)?);
     let m = matchup(&left, &right);
     let drives = cat.drives()?;
     let free = [a, b].map(|x| volumes::free(&x.1.mount).unwrap_or(x.1.free));
@@ -196,6 +212,7 @@ pub fn compare(
     let mut out = Compared {
         hidden,
         free,
+        pieces,
         a: a.0,
         b: b.0,
         verified_at: i64::MAX,

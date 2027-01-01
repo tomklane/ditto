@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod archive;
+mod fix;
 mod format;
 mod health;
 mod online;
@@ -172,6 +173,7 @@ pub struct App {
     online: online::Page,
     health: health::Watch,
     archive: archive::Archive,
+    fixing: Option<fix::Fixing>,
     quitting: bool,
 }
 
@@ -242,6 +244,7 @@ impl App {
             online: online::Page::load(),
             health: Default::default(),
             archive: Default::default(),
+            fixing: None,
             quitting: false,
         };
         app.reload();
@@ -605,6 +608,7 @@ impl App {
             self.online.changed();
             self.archive.stale();
             self.look_up_again();
+            self.look_at_fix_again();
         }
         for (kind, drive, name, o) in done {
             if let Some((t, c)) = self.finished(kind, &name, &o) {
@@ -1139,6 +1143,13 @@ impl App {
             todo.push(Todo::Start(Kind::Check, d.id));
             ui.close();
         }
+        if d.problems > 0
+            && self.cat.is_sick(d.id).unwrap_or(false)
+            && ui.button("Fix it…").clicked()
+        {
+            todo.push(Todo::Work(Do::Fix(d.id)));
+            ui.close();
+        }
         if let Some(v) = vol.filter(|v| !v.id.starts_with("folder:") && !v.system) {
             if ui.add_enabled(idle, egui::Button::new("Eject")).clicked() {
                 todo.push(Todo::Work(Do::Eject(v.clone())));
@@ -1288,6 +1299,12 @@ impl App {
                     {
                         todo.push(Todo::Start(Kind::Scan, d.id));
                     }
+                }
+                if d.problems > 0
+                    && self.cat.is_sick(d.id).unwrap_or(false)
+                    && ui.button(RichText::new("Fix it…").color(BAD)).clicked()
+                {
+                    todo.push(Todo::Work(Do::Fix(d.id)));
                 }
                 if d.is_scanned() && ui.button("Report").clicked() {
                     todo.push(Todo::Report(d.id));
@@ -2527,6 +2544,7 @@ impl eframe::App for App {
         self.format_window(&ctx);
         self.online_window(&ctx);
         self.health_window(&ctx);
+        self.fix_window(&ctx, &mut todo);
         self.watch_health();
         self.keep_online();
         self.act(todo);

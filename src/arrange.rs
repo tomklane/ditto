@@ -488,7 +488,7 @@ fn things(place: usize, p: &Place, t: &Tree, ch: &Choices) -> Vec<(Thing, usize)
                 continue;
             }
             Some(k) => Kind::parse(k).unwrap_or(Kind::Stay),
-            None if e.kind != DIR => Kind::Stay,
+            None if e.kind != DIR || crate::health::is_piece(path) => Kind::Stay,
             None if own => {
                 open(String::new());
                 continue;
