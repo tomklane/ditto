@@ -47,6 +47,8 @@ pub enum Kind {
     LookDisk,
     Format,
     Eject,
+    /// Anything to do with the online index.
+    Online,
 }
 
 impl Kind {
@@ -89,6 +91,7 @@ impl Kind {
             Kind::LookDisk => "Looking at",
             Kind::Format => "Formatting",
             Kind::Eject => "Ejecting",
+            Kind::Online => "Updating",
         }
     }
 }
@@ -137,6 +140,7 @@ pub enum Outcome {
     DiskLooked(Box<crate::format::Disk>, crate::format::Found),
     Formatted(i64, Volume),
     Ejected,
+    Online(Box<crate::online::Ended>),
     Stopped,
     Failed(String),
 }

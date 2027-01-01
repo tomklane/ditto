@@ -99,11 +99,27 @@ jobs:
             dist/DITTO-Windows.zip
             dist/DITTO-Windows.zip.sig
 
+  # The program behind the online index, in Cloudflare's own simulator: nobody gets in without
+  # signing in.
+  web:
+    runs-on: ubuntu-latest
+    if: ${{ !inputs.only }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --test online
+        env:
+          DITTO_SAVE_WORKER: ${{ github.workspace }}/worker.js
+      - run: |
+          npm install --no-save miniflare@4
+          node web/test.mjs worker.js
+
   # Tagging a version publishes it. Both systems must pass first, and both downloads appear together,
   # so the in-app updater never sees half a release.
   release:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [mac, windows]
+    needs: [mac, windows, web]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

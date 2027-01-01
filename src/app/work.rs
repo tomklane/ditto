@@ -108,6 +108,10 @@ pub(super) enum Do {
     /// Open the window that formats a drive, for slot A or B.
     Format(super::format::Want, Option<usize>, Option<String>),
     Eject(Volume),
+    /// Open the window for the online index.
+    Online,
+    /// Keep this project off it, or show it again.
+    HideOnline(String),
     /// Compare the two drives by name, size and date.
     Compare,
     /// Copy what only this drive has to the other one: (from, to).
@@ -464,6 +468,8 @@ impl App {
             }
             Do::CloseReorg => self.close_reorg(),
             Do::Format(w, slot, name) => self.open_format(w, slot, name),
+            Do::Online => self.open_online(),
+            Do::HideOnline(n) => self.hide_online(&n),
             Do::Eject(v) => {
                 if self.busy(&v.mount) {
                     self.say("This drive is busy. Wait for it to finish first");
@@ -894,6 +900,9 @@ impl App {
     ) -> Option<(String, Color32)> {
         if matches!(kind, Kind::LookDisk | Kind::Format) {
             return self.format_done(kind, o);
+        }
+        if kind == Kind::Online {
+            return self.online_done(o);
         }
         Some(match o {
             Outcome::Ejected => (format!("{name} can be unplugged now"), GOOD),

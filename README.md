@@ -65,6 +65,15 @@ Click something to see every copy of it, when each was verified, and whether its
 
 Deleting can't be undone. DITTO never deletes anything by itself.
 
+**Put it online…** makes a private web page where you can see and search the index from any phone or computer. It runs on your own free Cloudflare account. DITTO sets it up from a key you make there, which your computer keeps in Credential Manager or the keychain.
+
+- People sign in with a code that Cloudflare emails them. Only addresses you list get in.
+- It shows names, sizes, dates, drives, where drives are kept, and how each thing stands. Files, hashes, and your notes about drives never go online.
+- Keep confidential projects off it by name, or right-click one in the list.
+- The page can't change anything. It updates by itself when the index changes, if you leave that on.
+- Cloudflare asks for a payment card when you turn on Zero Trust, which does the sign-in. The Free plan costs $0.
+- **Take it offline** removes the page and everything on it.
+
 ### Reorganize
 
 ![The Reorganize page](docs/reorganize.png)
@@ -100,7 +109,7 @@ Indexing writes nothing. A backup drive you've labelled has a folder called `_di
 
 ## Your index is private
 
-The index is one file on your computer. DITTO uploads nothing, and only connects to GitHub to check for updates. You can turn that off in Settings. If you add DITTO to Claude, the names Claude looks up are sent to Claude as part of your chat.
+The index is one file on your computer. DITTO uploads nothing unless you put the index online, and only connects to GitHub to check for updates. You can turn that off in Settings. If you add DITTO to Claude, the names Claude looks up are sent to Claude as part of your chat.
 
 | System | Where it is |
 |---|---|

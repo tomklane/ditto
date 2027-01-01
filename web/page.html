@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>DITTO Index</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<header>
+  <h1>DITTO</h1>
+  <nav aria-label="Pages">
+    <button id="tab-projects" aria-pressed="true">Index</button>
+    <button id="tab-drives" aria-pressed="false">Drives</button>
+  </nav>
+  <input id="search" type="search" placeholder="Search every drive" aria-label="Search every drive" autocomplete="off" spellcheck="false">
+  <a id="out" href="/cdn-cgi/access/logout">Sign out</a>
+</header>
+<main>
+  <section id="list" aria-live="polite"><p class="dim" id="wait">Opening the index</p></section>
+  <aside id="about" hidden aria-label="Details"></aside>
+</main>
+<footer id="foot"></footer>
+<script src="/page.js" defer></script>
+</body>
+</html>

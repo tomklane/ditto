@@ -3,10 +3,10 @@
 //! This goes by the same rules as a delete. Only a copy on a labelled backup drive that was read
 //! in full within a year, on a drive without errors, counts as a backup.
 
-use crate::catalog::{Catalog, Entry, Hash, Role, UNREAD};
+use crate::catalog::{Catalog, Entry, Hash, Place, Project, Role, UNREAD};
 
 use crate::safety::MAX_AGE;
-use crate::scan::{FILE, SEQUENCE};
+use crate::scan::{DIR, FILE, SEQUENCE};
 use crate::util::now;
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
@@ -69,7 +69,8 @@ impl Status {
                 "Copied, but not read back yet. Verify the backup drives before you delete this."
             }
             Status::Unread => {
-                "There may be copies, but nobody has read them yet. Verify the drives to find out."
+                "Not all of it has been read and matched yet, so DITTO can't tell whether it's \
+                 backed up. Verify the drives, or back it up again. That only copies what's missing."
             }
             Status::Nothing => "No backup yet.",
             Status::Listed => {
@@ -177,6 +178,72 @@ pub fn short(names: &[&str]) -> String {
     out.join(", ")
 }
 
+/// A drive on the imported list may well hold a copy, even though nobody has scanned it yet.
+pub fn project_status(p: &Project, s: Status) -> Status {
+    let maybe = p
+        .places
+        .iter()
+        .any(|x| x.entry.is_none() && x.role == Role::Backup);
+    if s == Status::Nothing && maybe {
+        Status::Unread
+    } else {
+        s
+    }
+}
+
+/// The copy of a project that stands for all of them: the working one if there is one, and the
+/// biggest if not. An empty folder never hides one with something in it.
+pub fn main_place(p: &Project) -> Option<(&Place, &Entry)> {
+    p.places
+        .iter()
+        .filter_map(|x| Some((x, x.entry.as_ref()?)))
+        .max_by_key(|(x, e)| (e.files > 0, x.role != Role::Backup, e.size))
+}
+
+/// How a project stands.
+pub fn of_project(p: &Project, st: &Standing) -> Status {
+    main_place(p).map_or(Status::Listed, |(_, e)| {
+        project_status(p, st.get(e.id).status())
+    })
+}
+
+/// The same thing in several places, each with its path. The first one stands for all of them.
+pub type Spots = Vec<(Entry, String)>;
+
+/// What's in these folders together. They share a name, but each can hold things the others
+/// don't. Files with the same name that aren't the same file get a row each.
+pub fn inside(cat: &Catalog, folders: &Spots, working: &HashSet<i64>) -> Result<Vec<Spots>> {
+    let mut rows: Vec<Spots> = Vec::new();
+    let mut at: HashMap<(String, u8, u64), Vec<usize>> = HashMap::new();
+    for (f, path) in folders {
+        for e in cat.children(f.drive, Some(f.id))? {
+            let size = if e.kind == DIR { 0 } else { e.size };
+            let same = at.entry((e.name.to_lowercase(), e.kind, size)).or_default();
+            let row = same.iter().copied().find(|r| {
+                e.kind == DIR
+                    || rows[*r]
+                        .iter()
+                        .all(|(o, _)| o.hash.is_none() || e.hash.is_none() || o.hash == e.hash)
+            });
+            let spot = (e.clone(), crate::scan::join(path, &e.name));
+            match row {
+                Some(r) => rows[r].push(spot),
+                None => {
+                    same.push(rows.len());
+                    rows.push(vec![spot]);
+                }
+            }
+        }
+    }
+    for r in &mut rows {
+        r.sort_by_key(|(e, _)| {
+            std::cmp::Reverse((e.files > 0, working.contains(&e.drive), e.size))
+        });
+    }
+    rows.sort_by_cached_key(|r| (r[0].0.kind != DIR, crate::catalog::natural(&r[0].0.name)));
+    Ok(rows)
+}
+
 /// How every file and folder in the index stands.
 pub fn all(cat: &Catalog) -> Result<Standing> {
     at(cat, now())
@@ -214,6 +281,8 @@ pub fn at(cat: &Catalog, now: i64) -> Result<Standing> {
     let mut groups: HashMap<Key, Group> = HashMap::new();
     // Sizes of files on backup drives that nobody has read: any of them could be a copy.
     let mut maybe: HashSet<(u8, u64)> = HashSet::new();
+    // And sizes of the ones that were read, for working files that weren't.
+    let mut read: HashSet<(u8, u64)> = HashSet::new();
     let mut entries: Vec<Entry> = Vec::new();
     for d in drives.values() {
         for (e, _) in cat.paths(d.id)? {
@@ -222,6 +291,9 @@ pub fn at(cat: &Catalog, now: i64) -> Result<Standing> {
                     Some(h) => {
                         let g = groups.entry((e.kind, e.size, h)).or_default();
                         g.on |= names.bit(d.id);
+                        if d.role == Role::Backup {
+                            read.insert((e.kind, e.size));
+                        }
                         if d.role != Role::Backup {
                             g.work = true;
                         } else if e.checked == UNREAD {
@@ -266,6 +338,7 @@ pub fn at(cat: &Catalog, now: i64) -> Result<Standing> {
                 Some(g) if g.waiting => t.waiting = e.files,
                 Some(g) if !g.good.is_empty() => t.one = e.files,
                 _ if maybe.contains(&(e.kind, e.size)) => t.unread = e.files,
+                None if e.hash.is_none() && read.contains(&(e.kind, e.size)) => t.unread = e.files,
                 // On a backup drive itself, but never read there.
                 _ if drives[&e.drive].role == Role::Backup => t.unread = e.files,
                 _ => t.none = e.files,

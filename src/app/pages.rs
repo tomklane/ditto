@@ -40,6 +40,8 @@ pub(super) struct Line {
     project: Option<usize>,
     /// Found by another name: what it was called.
     was: String,
+    /// The same thing on other drives, which may hold more than this one.
+    more: standing::Spots,
 }
 
 #[derive(Default)]
@@ -131,8 +133,8 @@ pub(super) fn mac_or_windows(ui: &mut Ui, fs: &str) {
 }
 
 /// A disk, drawn.
-pub(super) fn disk_picture(ui: &mut Ui, c: Color32, w: f32) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(w, w * 1.26), Sense::hover());
+pub(super) fn disk_picture(ui: &mut Ui, c: Color32, w: f32) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(w, w * 1.26), Sense::hover());
     let p = ui.painter();
     let r = r.shrink(1.5);
     p.rect(
@@ -145,6 +147,7 @@ pub(super) fn disk_picture(ui: &mut Ui, c: Color32, w: f32) {
     let m = r.center() - egui::vec2(0.0, w * 0.12);
     p.circle_stroke(m, w * 0.28, Stroke::new(1.6, DIM));
     p.circle_filled(m, w * 0.06, DIM);
+    resp
 }
 
 fn chip(ui: &mut Ui, t: &str, n: usize, c: Option<Color32>, on: bool) -> egui::Response {
@@ -169,9 +172,11 @@ fn chip(ui: &mut Ui, t: &str, n: usize, c: Option<Color32>, on: bool) -> egui::R
 }
 
 fn mark(ui: &mut Ui, s: Status) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), Sense::hover());
+    let (r, dot) = ui.allocate_exact_size(egui::vec2(11.0, 11.0), Sense::hover());
     ui.painter().rect_filled(r, 3.0, color(s));
-    ui.add(egui::Label::new(s.label()).truncate());
+    dot.on_hover_text(s.about());
+    ui.add(egui::Label::new(s.label()).truncate())
+        .on_hover_text(s.about());
 }
 
 fn show_in() -> &'static str {
@@ -415,7 +420,8 @@ impl App {
                 }
                 Slot::Blank(d) => {
                     ui.horizontal(|ui| {
-                        disk_picture(ui, WARN, 46.0);
+                        disk_picture(ui, WARN, 46.0)
+                            .on_hover_text("Yellow: this isn't one of your backup drives yet");
                         ui.vertical(|ui| {
                             ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
                             ui.label(strong("New drive, not formatted").size(17.0));
@@ -432,7 +438,8 @@ impl App {
                 }
                 Slot::New(v, name) => {
                     ui.horizontal(|ui| {
-                        disk_picture(ui, WARN, 46.0);
+                        disk_picture(ui, WARN, 46.0)
+                            .on_hover_text("Yellow: this isn't one of your backup drives yet");
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
@@ -814,6 +821,7 @@ impl App {
                     place: standing::short(&st.names(t.on)),
                     project: None,
                     was: f.was.clone(),
+                    more: vec![],
                 };
                 match seen.get(&key) {
                     // The one on the working drive is the one that can be acted on.
@@ -830,17 +838,7 @@ impl App {
             }
         } else if let Some(all) = &self.projects {
             for (i, p) in all.iter().enumerate() {
-                let main = p
-                    .places
-                    .iter()
-                    .filter(|x| x.entry.is_some())
-                    .max_by_key(|x| {
-                        (
-                            x.role != Role::Backup,
-                            x.entry.as_ref().map_or(0, |e| e.size),
-                        )
-                    });
-                let Some(x) = main else {
+                let Some((x, _)) = standing::main_place(p) else {
                     let names: Vec<&str> = p.places.iter().map(|x| x.drive_name.as_str()).collect();
                     out.push(listed(
                         -1 - i as i64,
@@ -865,14 +863,26 @@ impl App {
                 out.push(Line {
                     path: e.name.clone(),
                     depth: 0,
-                    status: project_status(p, t.status()),
+                    status: standing::project_status(p, t.status()),
                     place: standing::short(&names),
                     drive: x.drive,
                     project: Some(i),
                     was: String::new(),
+                    more: vec![],
                     entry: e.clone(),
                 });
-                self.add_open(&mut out, &e, e.name.clone(), 1);
+                let mut spots = vec![(e.clone(), e.name.clone())];
+                spots.extend(
+                    p.places
+                        .iter()
+                        .filter_map(|q| q.entry.clone())
+                        .filter(|o| o.id != e.id)
+                        .map(|o| {
+                            let n = o.name.clone();
+                            (o, n)
+                        }),
+                );
+                self.add_open(&mut out, &spots, 1);
             }
         }
         if let Some(f) = self.index.filter {
@@ -903,26 +913,37 @@ impl App {
         self.index.made = Some(want);
     }
 
-    fn add_open(&self, out: &mut Vec<Line>, e: &Entry, path: String, depth: usize) {
-        if !self.index.open.contains(&e.id) {
+    /// What's in an open folder, on every drive that has it.
+    fn add_open(&self, out: &mut Vec<Line>, spots: &standing::Spots, depth: usize) {
+        if !self.index.open.contains(&spots[0].0.id) {
             return;
         }
         let st = &self.index.standing;
-        for c in self.cat.children(e.drive, Some(e.id)).unwrap_or_default() {
+        let working: HashSet<i64> = self
+            .drives
+            .iter()
+            .filter(|d| d.role != Role::Backup)
+            .map(|d| d.id)
+            .collect();
+        for row in standing::inside(&self.cat, spots, &working).unwrap_or_default() {
+            let (c, path) = row[0].clone();
             let t = st.get(c.id);
-            let p = join(&path, &c.name);
+            let on = row
+                .iter()
+                .fold(t.on, |on, (e, _)| on | st.get(e.id).on | st.bit(e.drive));
             out.push(Line {
                 drive: c.drive,
-                path: p.clone(),
+                path,
                 depth,
                 status: t.status(),
-                place: standing::short(&st.names(t.on)),
+                place: standing::short(&st.names(on)),
                 project: None,
                 was: String::new(),
+                more: row[1..].to_vec(),
                 entry: c.clone(),
             });
             if c.kind == DIR {
-                self.add_open(out, &c, p, depth + 1);
+                self.add_open(out, &row, depth + 1);
             }
         }
     }
@@ -1017,6 +1038,11 @@ impl App {
                         ));
                     }
                 }
+                for (e, path) in &l.more {
+                    if !v.iter().any(|x| x.0 == e.drive && x.1 == *path) {
+                        v.push((e.drive, path.clone(), self.oldest(e)));
+                    }
+                }
             }
         }
         v.sort_by_cached_key(|x| {
@@ -1047,14 +1073,7 @@ impl App {
             let all = self.projects.as_deref().unwrap_or_default();
             let mut n: HashMap<Status, usize> = HashMap::new();
             for p in all {
-                let main = p
-                    .places
-                    .iter()
-                    .filter_map(|x| Some((x.role != Role::Backup, x.entry.as_ref()?)))
-                    .max_by_key(|x| (x.0, x.1.size));
-                let s = main.map_or(Status::Listed, |(_, e)| {
-                    project_status(p, self.index.standing.get(e.id).status())
-                });
+                let s = standing::of_project(p, &self.index.standing);
                 *n.entry(s).or_default() += 1;
             }
             if chip(
@@ -1088,6 +1107,23 @@ impl App {
                 .clicked()
             {
                 todo.push(Todo::Show(View::Duplicates));
+            }
+            let (t, tip) = match () {
+                _ if !self.online.trouble.is_empty() => (
+                    RichText::new("Online: not updated").color(WARN),
+                    self.online.trouble.clone(),
+                ),
+                _ if self.online.cfg.on() => (
+                    RichText::new("Online"),
+                    format!("Updated {}", date_time(self.online.cfg.sent)),
+                ),
+                _ => (
+                    RichText::new("Put it online…"),
+                    "See and search this from your phone or any computer".into(),
+                ),
+            };
+            if ui.button(t).on_hover_text(tip).clicked() {
+                todo.push(Todo::Work(Do::Online));
             }
         });
         ui.add_space(8.0);
@@ -1274,6 +1310,17 @@ impl App {
                         {
                             todo.push(Todo::Reveal(here.clone().unwrap()));
                             ui.close();
+                        }
+                        if let (Some(_), true) = (l.project, self.online.cfg.on()) {
+                            let t = if self.is_hidden_online(&l.entry.name) {
+                                "Show on the online index"
+                            } else {
+                                "Keep off the online index"
+                            };
+                            if ui.button(t).clicked() {
+                                todo.push(Todo::Work(Do::HideOnline(l.entry.name.clone())));
+                                ui.close();
+                            }
                         }
                         if ui.button("Copy path").clicked() {
                             todo.push(Todo::Copy(match &here {
@@ -2159,19 +2206,6 @@ impl App {
 
 // ----- pieces ---------------------------------------------------------------------------------
 
-/// A drive on the imported list may well hold a copy, even though nobody has scanned it yet.
-fn project_status(p: &Project, s: Status) -> Status {
-    let maybe = p
-        .places
-        .iter()
-        .any(|x| x.entry.is_none() && x.role == Role::Backup);
-    if s == Status::Nothing && maybe {
-        Status::Unread
-    } else {
-        s
-    }
-}
-
 /// A row for something that's only on an imported list.
 fn listed(id: i64, drive: i64, name: &str, place: String, project: Option<usize>) -> Line {
     Line {
@@ -2198,6 +2232,7 @@ fn listed(id: i64, drive: i64, name: &str, place: String, project: Option<usize>
         place,
         project,
         was: String::new(),
+        more: vec![],
     }
 }
 

@@ -720,6 +720,16 @@ fn the_index_says_what_a_delete_would() {
     t.scan("work");
     assert_eq!(w("Lantern S1"), Status::Partly);
     assert_eq!(w("Lantern S1/cam/new.mov"), Status::Nothing);
+    // A working file DITTO hasn't read since it was touched may still be the one in the backups.
+    let f = std::fs::File::options()
+        .write(true)
+        .open(p.join("notes.txt"))
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(99))
+        .unwrap();
+    drop(f);
+    t.scan("work");
+    assert_eq!(w("Lantern S1/notes.txt"), Status::Unread);
     assert_eq!(w("Lantern S1/audio"), Status::Both);
     // A found drive with a copy under another name that nobody has read yet.
     put(&t.drive("Found"), "old/renamed.mov", &big(9, 5000));
@@ -815,4 +825,63 @@ fn resolve_projects_keep_their_links() {
         Some("Harbor Coffee spot")
     );
     assert_eq!(resolve::guess("LUT tests", &folders), None);
+}
+
+#[test]
+fn folders_with_the_same_name_show_what_every_drive_has() {
+    let t = T::new();
+    let (w, b) = (t.drive("work"), t.drive("Backup9 A"));
+    // An empty one on the working drive hid the full one on the backup drive.
+    std::fs::create_dir_all(w.join("archive")).unwrap();
+    put(&b, "Archive/2019_spot/a.mov", &big(1, 900));
+    put(&b, "Archive/2020_film/b.mov", &big(2, 900));
+    put(&w, "show/both.mov", &big(3, 900));
+    put(&w, "show/day1/new.mov", &big(4, 900));
+    put(&b, "show/both.mov", &big(3, 900));
+    put(&b, "show/day1/old.mov", &big(5, 900));
+    put(&b, "show/readme.txt", b"one");
+    put(&w, "show/readme.txt", b"other!");
+    t.scan("work");
+    t.scan("Backup9 A");
+    let cat = t.cat();
+    let work = t.id("work");
+    cat.set_role(work, Role::Work).unwrap();
+    cat.set_role(t.id("Backup9 A"), Role::Backup).unwrap();
+    let working = std::collections::HashSet::from([work]);
+    let all = cat.projects().unwrap();
+    let open = |name: &str| {
+        let p = all
+            .iter()
+            .find(|p| p.title.eq_ignore_ascii_case(name))
+            .unwrap();
+        let spots = p
+            .places
+            .iter()
+            .filter_map(|x| x.entry.clone())
+            .map(|e| (e.clone(), e.name))
+            .collect();
+        (
+            standing::main_place(p).unwrap().0.drive,
+            standing::inside(&cat, &spots, &working).unwrap(),
+        )
+    };
+    let names = |v: &[standing::Spots]| -> Vec<String> {
+        v.iter()
+            .map(|r| format!("{} x{}", r[0].0.name, r.len()))
+            .collect()
+    };
+    let (main, v) = open("archive");
+    assert_eq!(main, t.id("Backup9 A"));
+    assert_eq!(names(&v), ["2019_spot x1", "2020_film x1"]);
+    let (main, v) = open("show");
+    assert_eq!(main, work);
+    // The two readme files aren't the same file.
+    assert_eq!(
+        names(&v),
+        ["day1 x2", "both.mov x2", "readme.txt x1", "readme.txt x1"]
+    );
+    assert_eq!(v[1][0].0.drive, work);
+    let day = standing::inside(&cat, &v[0], &working).unwrap();
+    assert_eq!(names(&day), ["new.mov x1", "old.mov x1"]);
+    assert_eq!(day[1][0].1.to_lowercase(), "show/day1/old.mov");
 }

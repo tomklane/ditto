@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod format;
+mod online;
 mod pages;
 mod reorganize;
 mod work;
@@ -164,6 +165,7 @@ pub struct App {
     updating: Option<(Arc<Mutex<f32>>, Arc<AtomicBool>)>,
     work: work::State,
     index: pages::Index,
+    online: online::Page,
     quitting: bool,
 }
 
@@ -230,6 +232,7 @@ impl App {
                 Default::default()
             },
             index: Default::default(),
+            online: online::Page::load(),
             quitting: false,
         };
         app.reload();
@@ -588,7 +591,10 @@ impl App {
         if done.is_empty() {
             return;
         }
-        self.reload();
+        if done.iter().any(|d| d.0 != Kind::Online) {
+            self.reload();
+            self.online.changed();
+        }
         for (kind, drive, name, o) in done {
             if let Some((t, c)) = self.finished(kind, &name, &o) {
                 self.note = Some((t, c, Instant::now()));
@@ -2420,6 +2426,8 @@ impl eframe::App for App {
         self.drop_hint(&ctx);
         self.dialogs(&ctx, &mut todo);
         self.format_window(&ctx);
+        self.online_window(&ctx);
+        self.keep_online();
         self.act(todo);
     }
 }
@@ -2542,11 +2550,18 @@ fn drive_row(ui: &mut Ui, d: &Drive, plugged: bool, on: bool) -> egui::Response 
         p.rect_filled(b, 2.0, if used > 0.95 { WARN } else { DIM });
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &d.name));
-    resp.on_hover_text(if plugged {
-        "Plugged in"
+    let mut tip = if plugged {
+        "Plugged in".to_string()
     } else {
-        "Not plugged in"
-    })
+        "Gray circle: not plugged in".to_string()
+    };
+    if d.problems > 0 {
+        tip +=
+            "\nYellow: DITTO couldn't read some of it. Click the drive, then Report, to see what";
+    } else if d.total > 0 && d.free as f32 / (d.total as f32) < 0.05 {
+        tip += "\nYellow bar: almost full";
+    }
+    resp.on_hover_text(tip)
 }
 
 fn duplicate_row(ui: &mut Ui, d: &Duplicate, open: bool) -> egui::Response {

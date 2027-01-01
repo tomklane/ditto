@@ -12,6 +12,7 @@ pub mod format;
 pub mod jobs;
 pub mod mcp;
 pub mod mhl;
+pub mod online;
 pub mod pair;
 pub mod reorg;
 pub mod resolve;
