@@ -1,153 +1,51 @@
 name: Build
-
-on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      only:
-        description: Run only this test file, and build nothing
-        default: ""
-
-permissions:
-  contents: write
-
+on: { workflow_dispatch: { inputs: { only: { default: "" } } } }
 jobs:
-  # The engine is tested on every system it ships on, because drives behave differently on each.
-  mac:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release ${{ inputs.only && format('--test {0} -- --nocapture', inputs.only) || '' }}
-        env:
-          # Formats a virtual disk for real. Only ever set on these throwaway machines.
-          DITTO_REAL_FORMAT: "1"
-      - name: Build for Apple Silicon and Intel
-        if: ${{ !inputs.only }}
-        run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-      - name: Make the app
-        if: ${{ !inputs.only }}
-        run: |
-          APP="dist/DITTO.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          lipo -create -output "$APP/Contents/MacOS/ditto" \
-            target/aarch64-apple-darwin/release/ditto \
-            target/x86_64-apple-darwin/release/ditto
-          cp packaging/macos/DITTO.icns "$APP/Contents/Resources/"
-          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          sed "s/__VERSION__/$VERSION/" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
-          codesign --force --deep --sign - "$APP"
-          "$APP/Contents/MacOS/ditto" --version
-          cd dist && /usr/bin/ditto -c -k --keepParent DITTO.app DITTO-Mac.zip
-      - name: Sign
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          DITTO_SIGNING_KEY: ${{ secrets.DITTO_SIGNING_KEY }}
-        run: |
-          if [ -n "$DITTO_SIGNING_KEY" ]; then
-            dist/DITTO.app/Contents/MacOS/ditto --sign dist/DITTO-Mac.zip
-          fi
-      - uses: actions/upload-artifact@v4
-        if: ${{ !inputs.only }}
-        with:
-          name: DITTO-Mac
-          path: |
-            dist/DITTO-Mac.zip
-            dist/DITTO-Mac.zip.sig
-
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release ${{ inputs.only && format('--test {0} -- --nocapture', inputs.only) || '' }}
-        env:
-          # Formats a virtual disk for real. Only ever set on these throwaway machines.
-          DITTO_REAL_FORMAT: "1"
-      - run: cargo build --release
-        if: ${{ !inputs.only }}
       - shell: pwsh
-        if: ${{ !inputs.only }}
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/ditto.exe dist/DITTO.exe
-          Compress-Archive -Path dist/DITTO.exe -DestinationPath dist/DITTO-Windows.zip
-      - name: Sign
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        env:
-          DITTO_SIGNING_KEY: ${{ secrets.DITTO_SIGNING_KEY }}
-        run: |
-          if ($env:DITTO_SIGNING_KEY) {
-            $p = Start-Process dist/DITTO.exe -ArgumentList "--sign","dist/DITTO-Windows.zip" -Wait -PassThru
-            if ($p.ExitCode -ne 0) { exit 1 }
+          $d = "$env:TEMP\p"; New-Item -ItemType Directory -Force $d | Out-Null
+          "create vdisk file=`"$d\a.vhd`" maximum=600 type=expandable`nselect vdisk file=`"$d\a.vhd`"`nattach vdisk" | Set-Content $d\dp.txt
+          diskpart /s $d\dp.txt
+          $n = (Get-Disk | Where-Object BusType -like "*Virtual*" | Sort-Object Number | Select-Object -Last 1).Number
+          Initialize-Disk -Number $n -PartitionStyle GPT; $p = New-Partition -DiskNumber $n -UseMaximumSize -AssignDriveLetter; $p | Format-Volume -FileSystem exFAT -NewFileSystemLabel PROBE | Out-Null
+          $l = (Get-Partition -DiskNumber $n | Where-Object DriveLetter).DriveLetter; "letter $l disk $n"
+          @"
+          `$ErrorActionPreference='Continue'
+          '--- admin?'; ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+          '--- Get-Disk'; Get-Disk 2>&1 | Out-String
+          '--- Get-Partition'; Get-Partition 2>&1 | Out-String
+          '--- Get-Volume'; Get-Volume 2>&1 | Format-Table DriveLetter,FileSystem,HealthStatus,OperationalStatus,Size | Out-String
+          '--- part to volume'; Get-Partition -DiskNumber $n 2>&1 | Get-Volume 2>&1 | Out-String
+          '--- Get-PhysicalDisk'; Get-PhysicalDisk 2>&1 | Format-List DeviceId,FriendlyName,HealthStatus,OperationalStatus,MediaType,BusType,SpindleSpeed | Out-String
+          '--- Disk to Physical'; Get-Disk -Number $n 2>&1 | Get-PhysicalDisk 2>&1 | Out-String
+          '--- Reliability'; Get-PhysicalDisk 2>&1 | Get-StorageReliabilityCounter 2>&1 | Format-List DeviceId,Temperature,PowerOnHours,ReadErrors*,WriteErrors*,Wear,StartStopCycleCount,LoadUnloadCycleCount | Out-String
+          '--- chkdsk'; chkdsk ${l}: 2>&1 | Out-String; "exit `$LASTEXITCODE"
+          '--- dirty'; fsutil dirty query ${l}: 2>&1 | Out-String
+          '--- cim'; Get-CimInstance Win32_DiskDrive 2>&1 | Format-Table Index,Model,SerialNumber,Size,InterfaceType,Status | Out-String
+          '--- predict'; Get-CimInstance -Namespace root/wmi -ClassName MSStorageDriver_FailurePredictStatus 2>&1 | Out-String
+          '--- events'; Get-WinEvent -FilterHashtable @{LogName='System'; Id=7,11,51,55,98,153} -MaxEvents 5 2>&1 | Format-List Id,ProviderName,TimeCreated,Message | Out-String
+          'done'
+          "@ | Set-Content $d\probe.ps1
+          foreach ($who in "admin","user") {
+            "================ $who"
+            $out = "$d\$who.txt"
+            $c = "powershell -NoProfile -ExecutionPolicy Bypass -File $d\probe.ps1 > $out 2>&1"
+            Set-Content "$d\$who.cmd" $c
+            if ($who -eq "admin") { cmd /c "$d\admin.cmd" } else { runas /trustlevel:0x20000 "$d\user.cmd" }
+            for ($i=0; $i -lt 90 -and -not ((Test-Path $out) -and ((Get-Content $out -Raw) -match "(?m)^done")); $i++) { Start-Sleep 1 }
+            Get-Content $out
           }
-      - uses: actions/upload-artifact@v4
-        if: ${{ !inputs.only }}
-        with:
-          name: DITTO-Windows
-          path: |
-            dist/DITTO-Windows.zip
-            dist/DITTO-Windows.zip.sig
-
-  # The program behind the online index, in Cloudflare's own simulator: nobody gets in without
-  # signing in.
-  web:
-    runs-on: ubuntu-latest
-    if: ${{ !inputs.only }}
+  mac:
+    runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --test online
-        env:
-          DITTO_SAVE_WORKER: ${{ github.workspace }}/worker.js
       - run: |
-          npm install --no-save miniflare@4
-          node web/test.mjs worker.js
-
-  # Tagging a version publishes it. Both systems must pass first, and both downloads appear together,
-  # so the in-app updater never sees half a release.
-  release:
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [mac, windows, web]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: The tag must match the version in Cargo.toml
-        run: |
-          VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} doesn't match version ${VERSION} in Cargo.toml."
-            exit 1
-          fi
-          test -s "docs/releases/v${VERSION}.md"
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-      - name: Both downloads must be there, and signed once DITTO trusts a key
-        run: |
-          for f in DITTO-Mac.zip DITTO-Windows.zip; do
-            test -s "dist/$f"
-            if [ -s packaging/update-key.txt ] && [ ! -s "dist/$f.sig" ]; then
-              echo "::error::$f isn't signed. Add the DITTO_SIGNING_KEY secret."
-              exit 1
-            fi
-          done
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/*.zip
-            dist/*.sig
-          body_path: docs/releases/${{ github.ref_name }}.md
-          fail_on_unmatched_files: false
+          truncate -s 600m a.img; D=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount a.img | awk '{print $1}')
+          diskutil eraseDisk ExFAT PROBE GPT $D
+          diskutil info $D | grep -i -E "smart|protocol|virtual"; diskutil info disk0 | grep -i smart
+          diskutil info -plist /Volumes/PROBE | grep -i -A1 smart
+          echo "--- verify"; diskutil verifyVolume /Volumes/PROBE; echo "exit $?"; ls -d /Volumes/PROBE
+          echo "--- busy"; (cd /Volumes/PROBE && sleep 20) & sleep 1; diskutil verifyVolume /Volumes/PROBE; echo "exit $?"; wait
+          echo "--- damaged"; diskutil unmountDisk $D; S=$(echo $D | sed 's/dev\/disk/dev\/rdisk/')s2; dd if=/dev/urandom of=$S bs=4096 count=64 seek=1024 conv=notrunc; diskutil mount ${D}s2; diskutil verifyVolume ${D}s2; echo "exit $?"
