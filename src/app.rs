@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod format;
 mod pages;
 mod reorganize;
 mod work;
@@ -2418,6 +2419,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.drop_hint(&ctx);
         self.dialogs(&ctx, &mut todo);
+        self.format_window(&ctx);
         self.act(todo);
     }
 }

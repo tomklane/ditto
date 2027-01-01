@@ -35,6 +35,8 @@ pub(super) struct State {
     pub holds: Vec<Held>,
     pub suggestions: Vec<Suggestion>,
     pub reorg: Option<Reorg>,
+    pub disks: super::format::Disks,
+    pub format: Option<super::format::Window>,
 }
 
 /// How to sort the copy of one source.
@@ -103,6 +105,9 @@ pub(super) enum Do {
     CloseReorg,
     /// Put this drive in slot A or B.
     PickSlot(usize, PathBuf),
+    /// Open the window that formats a drive, for slot A or B.
+    Format(super::format::Want, Option<usize>, Option<String>),
+    Eject(Volume),
     /// Compare the two drives by name, size and date.
     Compare,
     /// Copy what only this drive has to the other one: (from, to).
@@ -264,7 +269,7 @@ impl App {
         self.refresh_reorg(true);
     }
 
-    fn begin(
+    pub(super) fn begin(
         &mut self,
         kind: Kind,
         name: String,
@@ -458,6 +463,24 @@ impl App {
                 });
             }
             Do::CloseReorg => self.close_reorg(),
+            Do::Format(w, slot, name) => self.open_format(w, slot, name),
+            Do::Eject(v) => {
+                if self.busy(&v.mount) {
+                    self.say("This drive is busy. Wait for it to finish first");
+                    return;
+                }
+                let name = v.label.clone();
+                self.begin(
+                    Kind::Eject,
+                    name,
+                    vec![v.mount.clone()],
+                    vec![],
+                    move |_| {
+                        ditto::format::eject(&v)?;
+                        Ok(Outcome::Ejected)
+                    },
+                );
+            }
             Do::PickSlot(i, p) => {
                 let v = &mut self.work.slots.picked;
                 // Choosing the drive that's in the other slot swaps them.
@@ -869,7 +892,11 @@ impl App {
         name: &str,
         o: &Outcome,
     ) -> Option<(String, Color32)> {
+        if matches!(kind, Kind::LookDisk | Kind::Format) {
+            return self.format_done(kind, o);
+        }
         Some(match o {
+            Outcome::Ejected => (format!("{name} can be unplugged now"), GOOD),
             Outcome::BackedUp(r) => {
                 let good = r.drives.iter().filter(|d| r.complete(d)).count();
                 self.work.report = Some(r.clone());

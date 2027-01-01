@@ -43,6 +43,10 @@ pub enum Kind {
     ListResolve,
     ExportResolve,
     Relink,
+    /// Looking at a disk before it's formatted.
+    LookDisk,
+    Format,
+    Eject,
 }
 
 impl Kind {
@@ -59,6 +63,7 @@ impl Kind {
                 | Kind::Erase
                 | Kind::Reorganize
                 | Kind::Undo
+                | Kind::Format
         )
     }
 
@@ -81,6 +86,9 @@ impl Kind {
             Kind::ListResolve => "Asking Resolve for",
             Kind::ExportResolve => "Exporting",
             Kind::Relink => "Relinking",
+            Kind::LookDisk => "Looking at",
+            Kind::Format => "Formatting",
+            Kind::Eject => "Ejecting",
         }
     }
 }
@@ -126,6 +134,9 @@ pub enum Outcome {
     Listed(Library),
     Exported(Exported),
     Relinked(Relinked),
+    DiskLooked(Box<crate::format::Disk>, crate::format::Found),
+    Formatted(i64, Volume),
+    Ejected,
     Stopped,
     Failed(String),
 }

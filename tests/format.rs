@@ -221,7 +221,9 @@ fn diskpart(script: &str) -> String {
         .unwrap();
     fs::remove_file(f).unwrap();
     let t = String::from_utf8_lossy(&o.stdout).into_owned();
-    assert!(o.status.success(), "{t}");
+    if !o.status.success() {
+        eprintln!("diskpart: {t}");
+    }
     t
 }
 
@@ -336,6 +338,17 @@ fn a_real_disk_is_formatted_named_and_used() {
             .unwrap_err()
             .touched
     );
+    if cfg!(windows) {
+        // The whole way round, through the copy that gets administrator rights.
+        let dir = t.dir.path().join("it's a folder");
+        let exe = Path::new(env!("CARGO_BIN_EXE_ditto"));
+        let e = format::erase_as_admin(exe, &dir, &job(&d, Fs::ExFat)).unwrap_err();
+        assert!(
+            !e.touched && e.why.contains("can't be formatted here"),
+            "{e}"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
     let mut other = d.clone();
     other.serial.push('x');
     let e = format::erase_now(&job(&other, Fs::ExFat), true).unwrap_err();

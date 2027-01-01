@@ -679,16 +679,24 @@ pub fn blank(at: &str, bytes: u64) -> Result<bool> {
     };
     let mut f = fs::File::open(&path).with_context(|| "Can't read this disk")?;
     const STEP: u64 = 1 << 20;
-    let last = (bytes / STEP).saturating_sub(1) * STEP;
-    let mut places: Vec<u64> = (0..8).map(|i| i * STEP).collect();
-    places.extend((1..200).map(|i| (last / STEP * i / 200) * STEP));
-    places.extend([last.saturating_sub(STEP), last]);
+    // Every format keeps its header near the start of its part, and parts start within the first
+    // few hundred MB. The rest is sampled, which is all of it on a small disk.
+    const START: u64 = 512;
+    let steps = bytes / STEP;
+    let mut places: Vec<u64> = (0..steps.min(START)).collect();
+    let rest = steps.saturating_sub(START);
+    let n = rest.min(600);
+    places.extend((0..n).map(|i| START + rest * i / n));
+    places.extend((steps.saturating_sub(16)..steps).filter(|p| *p >= START));
+    places.dedup();
     // Sector by sector reads need the memory lined up too.
     let mut buf = Buf::new(STEP as usize);
-    for p in places.into_iter().filter(|p| p + STEP <= bytes) {
-        f.seek(SeekFrom::Start(p)).context("Can't read this disk")?;
+    for p in places {
+        f.seek(SeekFrom::Start(p * STEP))
+            .context("Can't read this disk")?;
         f.read_exact(&mut buf).context("Can't read this disk")?;
-        if buf.iter().any(|b| *b != 0) {
+        let first = buf[0];
+        if !(first == 0 || first == 0xff) || buf.iter().any(|b| *b != first) {
             return Ok(false);
         }
     }
@@ -716,7 +724,8 @@ pub fn erase_now(j: &Job, images: bool) -> Result<PathBuf, Failed> {
     if d.raw && !blank(&d.at, d.size).map_err(|e| before(format!("{e:#}")))? {
         return Err(before(
             "The disk says it's blank, but there is something on it. It may be damaged, or used \
-             by another system",
+             by another system. If you're sure it's empty, format it with Disk Management on \
+             Windows or Disk Utility on a Mac",
         ));
     }
     let label = short_name(&j.label, j.fs);
@@ -812,17 +821,30 @@ pub fn helper(job: &Path) -> Result<()> {
 
 /// Runs the same program again with administrator rights. Windows asks the person first.
 fn erase(j: &Job) -> Result<PathBuf, Failed> {
+    // Pretend disks, to look at the windows with: nothing is erased.
+    #[cfg(debug_assertions)]
+    if std::env::var_os("DITTO_TEST_DISKS").is_some() {
+        let d = std::env::var_os("DITTO_TEST_DRIVES").ok_or_else(|| before("No test folder"))?;
+        let m = PathBuf::from(d).join(&j.label);
+        fs::create_dir_all(&m).map_err(before)?;
+        std::thread::sleep(Duration::from_secs(2));
+        return Ok(m);
+    }
     let needs = cfg!(windows) || j.disk.raw;
     if !needs {
         return erase_now(j, false);
     }
-    let dir = crate::util::data_dir().join("format");
+    let exe = std::env::current_exe().map_err(before)?;
+    erase_as_admin(&exe, &crate::util::data_dir().join("format"), j)
+}
+
+/// Starts `exe`, which is DITTO, with administrator rights, and waits for its answer.
+pub fn erase_as_admin(exe: &Path, dir: &Path, j: &Job) -> Result<PathBuf, Failed> {
     let file = dir.join(format!("{}.json", disk::new_id()));
     let answer = file.with_extension("answer");
     let r = (|| -> Result<Answer> {
         disk::write_small(&file, &serde_json::to_vec(j)?)?;
-        let exe = std::env::current_exe()?;
-        elevate(&exe, &file)?;
+        elevate(exe, &file)?;
         serde_json::from_slice(&fs::read(&answer).context("The formatter left no answer")?)
             .context("The formatter left no answer")
     })();
@@ -939,7 +961,7 @@ pub fn format_with(
         .find(|x| x.name.eq_ignore_ascii_case(name))
         .filter(|x| !found.known.iter().any(|k| k.0 == x.id));
     if let Some(x) = taken {
-        if x.is_scanned() || !x.label_id.is_empty() {
+        if x.is_scanned() || !x.label_id.is_empty() || !cat.listed_not_found(x.id)?.is_empty() {
             bail!(
                 "Nothing was erased. Another drive is already called {}",
                 x.name
@@ -976,7 +998,12 @@ pub fn format_with(
         }
     };
     for (id, old) in &found.known {
-        cat.emptied(*id)?;
+        // With a new name, the old drive is gone.
+        if old.eq_ignore_ascii_case(name) {
+            cat.emptied(*id)?;
+        } else {
+            cat.forget_drive(*id)?;
+        }
         cat.log("Formatted", &format!("{old}, which was on {}", d.name))?;
     }
     *progress.now.lock().unwrap() = "Waiting for the new drive".into();

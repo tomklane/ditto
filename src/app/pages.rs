@@ -1,8 +1,10 @@
 //! The Backup, Index and Resolve pages, and the screen for making space.
 
+use super::format::Want;
 use super::work::{card, problems, report, strong, title, Do};
 use super::*;
 use ditto::delete::Verdict;
+use ditto::format::Disk;
 use ditto::pair::{Against, Compared};
 use ditto::resolve::{self, Footage, Known};
 use ditto::standing::{self, Standing, Status};
@@ -93,10 +95,12 @@ enum Slot {
     Empty,
     /// Never labelled: it needs a name first.
     New(Volume, Option<String>),
+    /// Just out of the box: no computer can open it yet.
+    Blank(Disk),
     Ready(Drive, Volume),
 }
 
-fn mac_or_windows(ui: &mut Ui, fs: &str) {
+pub(super) fn mac_or_windows(ui: &mut Ui, fs: &str) {
     let f = fs.to_lowercase();
     let (mac, win) = match () {
         _ if f.contains("apfs") || f.contains("hfs") => (true, false),
@@ -127,7 +131,7 @@ fn mac_or_windows(ui: &mut Ui, fs: &str) {
 }
 
 /// A disk, drawn.
-fn disk_picture(ui: &mut Ui, c: Color32, w: f32) {
+pub(super) fn disk_picture(ui: &mut Ui, c: Color32, w: f32) {
     let (r, _) = ui.allocate_exact_size(egui::vec2(w, w * 1.26), Sense::hover());
     let p = ui.painter();
     let r = r.shrink(1.5);
@@ -215,8 +219,9 @@ impl App {
             x.or_else(|| (!left.is_empty()).then(|| left.remove(0)))
         };
         let (a, b) = (next(a), next(b));
+        let mut blank = self.work.disks.blank().into_iter();
         [a, b].map(|x| match x {
-            None => Slot::Empty,
+            None => blank.next().map_or(Slot::Empty, Slot::Blank),
             Some((v, Some(d))) if !d.label_id.is_empty() => Slot::Ready(d, v),
             Some((v, d)) => Slot::New(v, d.map(|d| d.name)),
         })
@@ -235,6 +240,14 @@ impl App {
 
     pub(super) fn backup_page(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
         let slots = self.slots();
+        if slots
+            .iter()
+            .any(|s| matches!(s, Slot::Empty | Slot::Blank(_)))
+            && !self.running(Kind::Format)
+        {
+            let ctx = ui.ctx().clone();
+            self.work.disks.keep_fresh(&ctx);
+        }
         let ready: Vec<&Drive> = slots
             .iter()
             .filter_map(|s| match s {
@@ -298,6 +311,15 @@ impl App {
                         for (i, s) in slots.iter().enumerate() {
                             ui.add_enabled_ui(!busy, |ui| self.slot_card(ui, i, s, todo));
                         }
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if ui
+                                .button("Format another drive…")
+                                .on_hover_text("Shows every drive that's plugged in")
+                                .clicked()
+                            {
+                                todo.push(Todo::Work(Do::Format(Want::Any, None, None)));
+                            }
+                        });
                     });
                 });
                 self.backup_bar(ui, &slots, busy, todo);
@@ -368,127 +390,197 @@ impl App {
                     }
                 });
         };
-        card(ui, |ui| match s {
-            Slot::Empty => {
-                ui.horizontal(|ui| {
-                    disk_picture(ui, LINE, 46.0);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
-                        ui.label(strong("Nothing plugged in").size(17.0));
-                        ui.label(RichText::new("Plug in a drive and it appears here").color(DIM));
-                    });
-                });
-            }
-            Slot::New(v, name) => {
-                ui.horizontal(|ui| {
-                    disk_picture(ui, WARN, 46.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
+        let shown = ui.scope(|ui| {
+            card(ui, |ui| match s {
+                Slot::Empty => {
+                    ui.horizontal(|ui| {
+                        disk_picture(ui, LINE, 46.0);
+                        ui.vertical(|ui| {
                             ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                choose(ui, todo)
+                            ui.label(strong("Nothing plugged in").size(17.0));
+                            ui.label(
+                                RichText::new("Plug in a drive and it appears here").color(DIM),
+                            );
+                        });
+                    });
+                }
+                Slot::Blank(d) => {
+                    ui.horizontal(|ui| {
+                        disk_picture(ui, WARN, 46.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
+                            ui.label(strong("New drive, not formatted").size(17.0));
+                            ui.label(
+                                RichText::new(format!("{} {}", size(d.size), d.name)).color(DIM),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                    if primary(ui, "Name and format…", true).clicked() {
+                        let w = Want::Disk(d.serial.clone());
+                        todo.push(Todo::Work(Do::Format(w, Some(i), None)));
+                    }
+                }
+                Slot::New(v, name) => {
+                    ui.horizontal(|ui| {
+                        disk_picture(ui, WARN, 46.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    choose(ui, todo)
+                                });
+                            });
+                            ui.label(strong(name.as_ref().unwrap_or(&v.label)).size(17.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} free of {}",
+                                        size(v.free),
+                                        size(v.total)
+                                    ))
+                                    .color(DIM),
+                                );
+                                mac_or_windows(ui, &v.fs);
                             });
                         });
-                        ui.label(strong(name.as_ref().unwrap_or(&v.label)).size(17.0));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} free of {}",
-                                    size(v.free),
-                                    size(v.total)
-                                ))
-                                .color(DIM),
-                            );
-                            mac_or_windows(ui, &v.fs);
-                        });
                     });
-                });
-                ui.add_space(4.0);
-                wrap(
-                    ui,
-                    "DITTO doesn't know this drive as a backup yet. Give it a name so it can \
-                     always be told apart. Nothing on it changes.",
-                    WARN,
-                );
-                if primary(ui, "Name this drive…", !self.busy(&v.mount)).clicked() {
-                    todo.push(Todo::Label(v.clone(), name.clone()));
-                }
-            }
-            Slot::Ready(d, v) => {
-                let sick = !self
-                    .cat
-                    .problems_of(d.id, "check")
-                    .unwrap_or_default()
-                    .is_empty();
-                ui.horizontal(|ui| {
-                    disk_picture(ui, if sick { BAD } else { ACCENT }, 46.0);
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
-                            let (t, c) = match (sick, d.files) {
-                                (true, _) => ("Had errors", BAD),
-                                (_, 0) => ("Empty, ready", GOOD),
-                                _ => ("Archived", ACCENT),
-                            };
-                            ui.label(RichText::new(t).color(c));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                choose(ui, todo)
-                            });
-                        });
-                        ui.label(strong(&d.name).size(17.0));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} free of {}",
-                                    size(v.free),
-                                    size(v.total)
-                                ))
-                                .color(DIM),
-                            );
-                            mac_or_windows(ui, &v.fs);
-                        });
-                    });
-                });
-                if v.total > 0 {
-                    let used = 1.0 - v.free as f32 / v.total as f32;
-                    ui.add(
-                        egui::ProgressBar::new(used)
-                            .desired_height(8.0)
-                            .fill(if used > 0.95 { WARN } else { ACCENT }),
-                    );
-                }
-                if sick {
+                    ui.add_space(4.0);
                     wrap(
+                        ui,
+                        "DITTO doesn't know this drive as a backup yet. Give it a name so it can \
+                     always be told apart. Nothing on it changes.",
+                        WARN,
+                    );
+                    let idle = !self.busy(&v.mount);
+                    ui.horizontal(|ui| {
+                        if primary(ui, "Name this drive…", idle).clicked() {
+                            todo.push(Todo::Label(v.clone(), name.clone()));
+                        }
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Name and format…"))
+                            .on_hover_text("For a drive you want to start fresh with")
+                            .clicked()
+                        {
+                            let w = Want::Mount(v.mount.clone());
+                            todo.push(Todo::Work(Do::Format(w, Some(i), name.clone())));
+                        }
+                    });
+                }
+                Slot::Ready(d, v) => {
+                    let sick = !self
+                        .cat
+                        .problems_of(d.id, "check")
+                        .unwrap_or_default()
+                        .is_empty();
+                    ui.horizontal(|ui| {
+                        disk_picture(ui, if sick { BAD } else { ACCENT }, 46.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Drive {letter}")).color(DIM));
+                                let (t, c) = match (sick, d.files) {
+                                    (true, _) => ("Had errors", BAD),
+                                    (_, 0) => ("Empty, ready", GOOD),
+                                    _ => ("Archived", ACCENT),
+                                };
+                                ui.label(RichText::new(t).color(c));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    choose(ui, todo)
+                                });
+                            });
+                            ui.label(strong(&d.name).size(17.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} free of {}",
+                                        size(v.free),
+                                        size(v.total)
+                                    ))
+                                    .color(DIM),
+                                );
+                                mac_or_windows(ui, &v.fs);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                    .add_enabled(!self.busy(&v.mount), egui::Button::new("Eject"))
+                                    .on_hover_text(
+                                        "Always eject before you unplug. exFAT drives can lose \
+                                         files when they're pulled out while something is open.",
+                                    )
+                                    .clicked()
+                                {
+                                    todo.push(Todo::Work(Do::Eject(v.clone())));
+                                }
+                                });
+                            });
+                        });
+                    });
+                    if v.total > 0 {
+                        let used = 1.0 - v.free as f32 / v.total as f32;
+                        ui.add(
+                            egui::ProgressBar::new(used)
+                                .desired_height(8.0)
+                                .fill(if used > 0.95 { WARN } else { ACCENT }),
+                        );
+                    }
+                    if sick {
+                        wrap(
                         ui,
                         "Some files couldn't be read or didn't match. Its copies don't count until \
                          a full verify finds nothing wrong.",
                         BAD,
                     );
+                    }
+                    let waiting: u64 = self
+                        .work
+                        .unread
+                        .iter()
+                        .find(|u| u.0 == d.id)
+                        .map(|u| u.1)
+                        .unwrap_or(0);
+                    if waiting > 0 {
+                        ui.horizontal(|ui| {
+                            let on = !self.busy(&v.mount);
+                            if ui
+                                .add_enabled(on, egui::Button::new("Verify now"))
+                                .clicked()
+                            {
+                                todo.push(Todo::Start(Kind::Verify, d.id));
+                            }
+                            ui.label(
+                                RichText::new(format!("{} waiting to be verified", size(waiting)))
+                                    .color(WARN),
+                            );
+                        });
+                    }
                 }
-                let waiting: u64 = self
-                    .work
-                    .unread
-                    .iter()
-                    .find(|u| u.0 == d.id)
-                    .map(|u| u.1)
-                    .unwrap_or(0);
-                if waiting > 0 {
-                    ui.horizontal(|ui| {
-                        let on = !self.busy(&v.mount);
-                        if ui
-                            .add_enabled(on, egui::Button::new("Verify now"))
-                            .clicked()
-                        {
-                            todo.push(Todo::Start(Kind::Verify, d.id));
-                        }
-                        ui.label(
-                            RichText::new(format!("{} waiting to be verified", size(waiting)))
-                                .color(WARN),
-                        );
-                    });
-                }
-            }
+            })
         });
+        let Slot::Ready(d, v) = s else { return };
+        // Under the buttons, so they still get their own clicks.
+        let r = ui.interact(
+            shown.response.rect,
+            ui.scope_id().with(("slot menu", i)),
+            Sense::hover(),
+        );
+        let hit = ui.input(|x| x.pointer.secondary_clicked()) && r.contains_pointer();
+        egui::Popup::menu(&r)
+            .open_memory(hit.then_some(egui::SetOpenCommand::Bool(true)))
+            .at_pointer_fixed()
+            .show(|ui| {
+                ui.set_min_width(200.0);
+                let idle = !self.busy(&v.mount);
+                if ui.button(show_in()).clicked() {
+                    todo.push(Todo::Reveal(v.mount.clone()));
+                }
+                if ui.add_enabled(idle, egui::Button::new("Eject")).clicked() {
+                    todo.push(Todo::Work(Do::Eject(v.clone())));
+                }
+                ui.separator();
+                if ui.add_enabled(idle, egui::Button::new("Format…")).clicked() {
+                    let w = Want::Mount(v.mount.clone());
+                    todo.push(Todo::Work(Do::Format(w, Some(i), Some(d.name.clone()))));
+                }
+            });
     }
 
     fn backup_bar(&mut self, ui: &mut Ui, slots: &[Slot; 2], busy: bool, todo: &mut Vec<Todo>) {

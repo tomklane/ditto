@@ -6,6 +6,10 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      only:
+        description: Run only this test file, and build nothing
+        default: ""
 
 permissions:
   contents: write
@@ -20,15 +24,17 @@ jobs:
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
+      - run: cargo test --release ${{ inputs.only && format('--test {0} -- --nocapture', inputs.only) || '' }}
         env:
           # Formats a virtual disk for real. Only ever set on these throwaway machines.
           DITTO_REAL_FORMAT: "1"
       - name: Build for Apple Silicon and Intel
+        if: ${{ !inputs.only }}
         run: |
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
       - name: Make the app
+        if: ${{ !inputs.only }}
         run: |
           APP="dist/DITTO.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -50,6 +56,7 @@ jobs:
             dist/DITTO.app/Contents/MacOS/ditto --sign dist/DITTO-Mac.zip
           fi
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.only }}
         with:
           name: DITTO-Mac
           path: |
@@ -62,12 +69,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
+      - run: cargo test --release ${{ inputs.only && format('--test {0} -- --nocapture', inputs.only) || '' }}
         env:
           # Formats a virtual disk for real. Only ever set on these throwaway machines.
           DITTO_REAL_FORMAT: "1"
       - run: cargo build --release
+        if: ${{ !inputs.only }}
       - shell: pwsh
+        if: ${{ !inputs.only }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/ditto.exe dist/DITTO.exe
@@ -83,6 +92,7 @@ jobs:
             if ($p.ExitCode -ne 0) { exit 1 }
           }
       - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.only }}
         with:
           name: DITTO-Windows
           path: |
