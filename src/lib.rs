@@ -9,6 +9,7 @@ pub mod delete;
 pub mod disk;
 pub mod fingerprint;
 pub mod format;
+pub mod health;
 pub mod jobs;
 pub mod mcp;
 pub mod mhl;

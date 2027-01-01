@@ -1,0 +1,461 @@
+//! Is a drive itself in good shape? This only ever reads. Repairing is left to the system's own
+//! tools, after everything worth keeping has been copied off.
+
+use crate::disk;
+use crate::volumes::Volume;
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// Kinds of problems in the index: what the system says when a drive is plugged in, and what a
+/// full check found.
+pub const STATUS: &str = "status";
+pub const HEALTH: &str = "health";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Smart {
+    /// The case or the drive doesn't pass it on.
+    #[default]
+    Unknown,
+    Fine,
+    Failing,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub smart: Smart,
+    /// What's wrong, in words.
+    pub trouble: Vec<String>,
+    /// Hours used, temperature and the like.
+    pub facts: Vec<(String, String)>,
+    /// Is the list of files on it in order? None: it wasn't or couldn't be checked.
+    pub files: Option<bool>,
+    /// What the system's own check said.
+    pub details: String,
+}
+
+pub const FAILING: &str =
+    "The drive reports that it's failing. Copy everything off it now, and don't use it again";
+pub const MESSY: &str =
+    "The list of files on it is damaged. Copy what's only on this drive first, then repair it";
+pub const UNCLEAN: &str =
+    "It wasn't ejected last time, or it was in use when the computer stopped. Check its health";
+
+impl Health {
+    pub fn good(&self) -> bool {
+        self.trouble.is_empty() && self.files != Some(false)
+    }
+    fn say(&mut self, t: &str) {
+        if !self.trouble.iter().any(|x| x == t) {
+            self.trouble.push(t.into());
+        }
+    }
+}
+
+fn letter(mount: &Path) -> Option<char> {
+    let m = mount.to_string_lossy().into_owned();
+    let mut c = m.chars();
+    let l = c.next().filter(|c| c.is_ascii_alphabetic())?;
+    (c.next() == Some(':') && c.as_str().len() <= 1).then_some(l)
+}
+
+/// What the system knows already, for each of these places. Takes a second or two, and needs no
+/// permission.
+#[cfg(windows)]
+pub fn quick(mounts: &[PathBuf]) -> Result<Vec<(PathBuf, Health)>> {
+    let letters: Vec<char> = mounts.iter().filter_map(|m| letter(m)).collect();
+    if letters.is_empty() {
+        return Ok(vec![]);
+    }
+    let list = letters
+        .iter()
+        .map(|l| format!("'{l}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let t = crate::format::powershell(&format!(
+        r#"
+        $link = @(Get-CimInstance Win32_LogicalDiskToPartition -ErrorAction SilentlyContinue)
+        $phys = @(Get-PhysicalDisk -ErrorAction SilentlyContinue)
+        $out = @({list} | ForEach-Object {{
+            $l = $_
+            $v = Get-Volume -DriveLetter $l -ErrorAction SilentlyContinue
+            $a = @($link | Where-Object {{ $_.Dependent.DeviceID -eq "${{l}}:" }} | ForEach-Object {{ $_.Antecedent.DeviceID }})[0]
+            $n = if ("$a" -match '#(\d+)') {{ $Matches[1] }} else {{ '' }}
+            $p = @($phys | Where-Object {{ "$($_.DeviceId)" -eq $n }})[0]
+            $null = & fsutil.exe dirty query "${{l}}:" 2>&1
+            $w = @(Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='${{l}}:'" -ErrorAction SilentlyContinue)[0]
+            [pscustomobject]@{{ letter="$l"; volume="$($v.HealthStatus)"; state="$($v.OperationalStatus)";
+                disk="$($p.HealthStatus)"; why="$($p.OperationalStatus)"; dirty=[bool]$w.VolumeDirty;
+                bus="$($p.BusType)" }}
+        }})
+        ConvertTo-Json -InputObject $out -Depth 4 -Compress
+        "#
+    ))?;
+    let v: serde_json::Value = serde_json::from_str(t.trim_start_matches('\u{feff}').trim())
+        .context("Can't read the drive's status")?;
+    Ok(v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| {
+            let text = |k: &str| x[k].as_str().unwrap_or_default();
+            let m = mounts
+                .iter()
+                .find(|m| letter(m).is_some_and(|l| text("letter") == l.to_string()))?;
+            Some((
+                m.clone(),
+                from_windows(
+                    text("volume"),
+                    text("state"),
+                    text("disk"),
+                    text("why"),
+                    x["dirty"].as_bool() == Some(true),
+                ),
+            ))
+        })
+        .collect())
+}
+
+/// Windows' words for a volume and for the disk under it.
+#[cfg(any(windows, test))]
+fn from_windows(volume: &str, state: &str, disk: &str, why: &str, dirty: bool) -> Health {
+    let mut h = Health::default();
+    let predicted = why.contains("Predictive Failure");
+    match disk {
+        "Healthy" | "" | "Unknown" if !predicted => {}
+        "Warning" if !predicted => h.say(
+            "Windows has a warning about this drive. Check its health, and make sure everything \
+             on it has another copy",
+        ),
+        _ => {
+            h.smart = Smart::Failing;
+            h.say(FAILING);
+        }
+    }
+    let needs = ["Needed", "Spot Fix", "Full Repair", "Scan"]
+        .iter()
+        .any(|w| state.contains(w));
+    if needs || (!["Healthy", "", "Unknown"].contains(&volume)) {
+        h.files = Some(false);
+        h.say(MESSY);
+    } else if dirty {
+        h.say(UNCLEAN);
+    }
+    h
+}
+
+#[cfg(target_os = "macos")]
+pub fn quick(mounts: &[PathBuf]) -> Result<Vec<(PathBuf, Health)>> {
+    let mut out = Vec::new();
+    for m in mounts {
+        let Ok(v) = crate::format::info(&m.to_string_lossy()) else {
+            continue;
+        };
+        // A volume says nothing about the disk itself, so that one is asked as well.
+        let whole = v["ParentWholeDisk"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let d = crate::format::info(&whole).unwrap_or_default();
+        out.push((
+            m.clone(),
+            from_mac(
+                d["SMARTStatus"]
+                    .as_str()
+                    .or(v["SMARTStatus"].as_str())
+                    .unwrap_or_default(),
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn from_mac(smart: &str) -> Health {
+    let mut h = Health::default();
+    match smart {
+        "Verified" => h.smart = Smart::Fine,
+        "" | "Not Supported" => {}
+        _ => {
+            h.smart = Smart::Failing;
+            h.say(FAILING);
+        }
+    }
+    h
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn quick(_: &[PathBuf]) -> Result<Vec<(PathBuf, Health)>> {
+    Ok(vec![])
+}
+
+// ----- the full check -------------------------------------------------------------------------
+
+/// Checks the list of files with the system's own tool, in the mode that changes nothing, and
+/// reads what the drive keeps about itself. Windows asks for permission first.
+pub fn check(vol: &Volume) -> Result<Health> {
+    if vol.id.starts_with("folder:") {
+        bail!("This is a folder and not a drive");
+    }
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe()?;
+        let dir = crate::util::data_dir().join("health");
+        as_admin(&exe, &dir, &vol.mount)
+    }
+    #[cfg(not(windows))]
+    check_now(&vol.mount)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Job {
+    mount: PathBuf,
+}
+
+/// Starts `exe`, which is DITTO, with administrator rights, and waits for its answer.
+pub fn as_admin(exe: &Path, dir: &Path, mount: &Path) -> Result<Health> {
+    let job = dir.join(format!("{}.json", disk::new_id()));
+    let answer = job.with_extension("answer");
+    let r = (|| -> Result<Health> {
+        disk::write_small(
+            &job,
+            &serde_json::to_vec(&Job {
+                mount: mount.into(),
+            })?,
+        )?;
+        crate::format::elevate(exe, "--drive-health", &job).map_err(|e| {
+            if format!("{e:#}").contains("cancel") {
+                anyhow::anyhow!("Permission wasn't given, so nothing was checked")
+            } else {
+                e
+            }
+        })?;
+        let r: std::result::Result<Health, String> =
+            serde_json::from_slice(&std::fs::read(&answer).context("The check left no answer")?)?;
+        r.map_err(|e| anyhow::anyhow!(e))
+    })();
+    let _ = std::fs::remove_file(&job);
+    let _ = std::fs::remove_file(&answer);
+    r
+}
+
+/// What the copy of DITTO with administrator rights does.
+pub fn helper(job: &Path) -> Result<()> {
+    let j: Job = serde_json::from_slice(&std::fs::read(job)?)?;
+    let r = check_now(&j.mount).map_err(|e| format!("{e:#}"));
+    disk::write_small(&job.with_extension("answer"), &serde_json::to_vec(&r)?)
+}
+
+/// The check itself, with the rights this process has.
+pub fn check_now(mount: &Path) -> Result<Health> {
+    let mut h = quick(&[mount.to_path_buf()])?
+        .pop()
+        .map(|x| x.1)
+        .context("The drive isn't there any more")?;
+    look_inside(mount, &mut h)?;
+    Ok(h)
+}
+
+#[cfg(windows)]
+fn look_inside(mount: &Path, h: &mut Health) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let l = letter(mount).context("This drive has no letter")?;
+    let t = crate::format::powershell(&format!(
+        r#"
+        $a = @(Get-CimInstance Win32_LogicalDiskToPartition | Where-Object {{ $_.Dependent.DeviceID -eq '{l}:' }} | ForEach-Object {{ $_.Antecedent.DeviceID }})[0]
+        $n = if ("$a" -match '#(\d+)') {{ $Matches[1] }} else {{ '' }}
+        $p = @(Get-PhysicalDisk | Where-Object {{ "$($_.DeviceId)" -eq $n }})[0]
+        $c = if ($p) {{ $p | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue }} else {{ $null }}
+        ConvertTo-Json -Compress -InputObject ([pscustomobject]@{{ hours=$c.PowerOnHours; heat=$c.Temperature; wear=$c.Wear;
+            read=$c.ReadErrorsUncorrected; write=$c.WriteErrorsUncorrected; starts=$c.StartStopCycleCount;
+            kind="$($p.MediaType)"; spin=$p.SpindleSpeed }})
+        "#
+    ))
+    .unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_str(t.trim()).unwrap_or_default();
+    counters(&v, h);
+    // Without any switch, chkdsk only looks.
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let o = std::process::Command::new(format!(r"{root}\System32\chkdsk.exe"))
+        .arg(format!("{l}:"))
+        .stdin(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .output()
+        .context("Can't start Windows' own check")?;
+    h.details = tidy(&String::from_utf8_lossy(&o.stdout));
+    match o.status.code() {
+        Some(0) => h.files = Some(true),
+        // 2: it would clean up, but that takes a repair. Nothing is lost.
+        Some(2) => h.files = Some(true),
+        _ => {
+            h.files = Some(false);
+            h.say(MESSY);
+        }
+    }
+    Ok(())
+}
+
+/// What a drive counts about itself. Nothing is nothing: many cases pass none of it on.
+#[cfg(any(windows, test))]
+fn counters(v: &serde_json::Value, h: &mut Health) {
+    use crate::util::count;
+    let n = |k: &str| v[k].as_u64();
+    let any = ["hours", "read", "write", "starts"]
+        .iter()
+        .any(|k| n(k).is_some_and(|x| x > 0));
+    if any && h.smart == Smart::Unknown {
+        h.smart = Smart::Fine;
+    }
+    if let Some(x) = n("hours").filter(|x| *x > 0) {
+        h.facts
+            .push(("Used for".into(), format!("{} hours", count(x))));
+    }
+    if let Some(x) = n("heat").filter(|x| *x > 0 && *x < 120) {
+        h.facts.push(("Temperature".into(), format!("{x} °C")));
+        if x >= 60 && v["kind"] != "SSD" {
+            h.say("The drive is very hot. Let it cool down, and give it more air");
+        }
+    }
+    if let Some(x) = n("starts").filter(|x| *x > 0) {
+        h.facts
+            .push(("Started".into(), format!("{} times", count(x))));
+    }
+    if let Some(x) = n("wear").filter(|x| *x > 0 && *x <= 100) {
+        h.facts.push(("Worn".into(), format!("{x}%")));
+        if x >= 90 {
+            h.say("The drive is nearly worn out. Replace it soon");
+        }
+    }
+    for (k, what) in [("read", "read"), ("write", "write")] {
+        if let Some(x) = n(k) {
+            h.facts
+                .push((format!("Parts it couldn't {what}"), count(x)));
+            if x > 0 {
+                h.say(
+                    "The drive has parts it can't read or write any more. Make sure everything on \
+                     it has another copy, and replace it",
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn look_inside(mount: &Path, h: &mut Health) -> Result<()> {
+    let info = crate::format::info(&mount.to_string_lossy())?;
+    let at = info["DeviceIdentifier"]
+        .as_str()
+        .context("The drive isn't there any more")?;
+    // This only looks. It closes the drive for a moment and opens it again.
+    let o = std::process::Command::new("/usr/sbin/diskutil")
+        .args(["verifyVolume", at])
+        .output()
+        .context("Can't start macOS' own check")?;
+    let t = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    h.details = tidy(&t);
+    if o.status.success() {
+        h.files = Some(true);
+    } else if t.contains("-69673")
+        || t.contains("unable to unmount")
+        || t.contains("Unable to unmount")
+    {
+        bail!("Something is using this drive. Close it and try again");
+    } else {
+        h.files = Some(false);
+        h.say(MESSY);
+    }
+    // A damaged one may not open by itself any more.
+    let _ = std::process::Command::new("/usr/sbin/diskutil")
+        .args(["mount", at])
+        .output();
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn look_inside(_: &Path, h: &mut Health) -> Result<()> {
+    h.files = None;
+    Ok(())
+}
+
+/// The last lines that say something, without the counting up.
+fn tidy(t: &str) -> String {
+    let v: Vec<&str> = t
+        .split(['\n', '\r'])
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains("percent complete") && !l.contains('%'))
+        .collect();
+    v[v.len().saturating_sub(40)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn what_windows_says() {
+        let w = from_windows;
+        assert!(w("Healthy", "OK", "Healthy", "OK", false).good());
+        // A case that says nothing isn't a healthy drive, but it isn't a problem either.
+        let h = w("", "", "", "", false);
+        assert!(h.good() && h.smart == Smart::Unknown);
+        assert_eq!(w("Healthy", "OK", "Healthy", "OK", true).trouble, [UNCLEAN]);
+        assert_eq!(
+            w("Warning", "Full Repair Needed", "Healthy", "OK", true).trouble,
+            [MESSY]
+        );
+        assert_eq!(
+            w("Healthy", "Scan Needed", "Healthy", "OK", false).files,
+            Some(false)
+        );
+        for (d, y) in [
+            ("Unhealthy", "OK"),
+            ("Warning", "Predictive Failure"),
+            ("Healthy", "Predictive Failure"),
+        ] {
+            let h = w("Healthy", "OK", d, y, false);
+            assert_eq!(
+                (h.smart, &h.trouble[..]),
+                (Smart::Failing, &[FAILING.into()][..])
+            );
+        }
+        assert!(!w("Healthy", "OK", "Warning", "Starting", false).good());
+        assert_eq!(from_mac("Verified").smart, Smart::Fine);
+        assert_eq!(from_mac("Not Supported").smart, Smart::Unknown);
+        assert_eq!(from_mac("Failing").smart, Smart::Failing);
+    }
+
+    #[test]
+    fn what_a_drive_counts() {
+        let go = |v| {
+            let mut h = Health::default();
+            counters(&v, &mut h);
+            h
+        };
+        let h = go(json!({"hours": null, "heat": 0, "wear": 0, "read": null, "write": null}));
+        assert!(h.good() && h.facts.is_empty() && h.smart == Smart::Unknown);
+        let h = go(json!({"hours": 12000, "heat": 35, "read": 0, "write": 0, "kind": "HDD"}));
+        assert!(h.good() && h.smart == Smart::Fine);
+        assert_eq!(h.facts[0].1, "12,000 hours");
+        assert!(!go(json!({"hours": 1, "read": 3})).good());
+        assert!(!go(json!({"heat": 66, "kind": "HDD"})).good());
+        assert!(!go(json!({"wear": 95})).good());
+    }
+
+    #[test]
+    fn letters() {
+        let l = |p: &str| letter(Path::new(p));
+        assert_eq!(l("E:\\"), Some('E'));
+        assert_eq!(l("E:"), Some('E'));
+        for p in ["E:\\folder", "/Volumes/X", "", "';x"] {
+            assert_eq!(l(p), None, "{p}");
+        }
+        assert_eq!(
+            tidy("a\r\n10 percent completed.\r20 percent completed..\r\nb\n"),
+            "a\nb"
+        );
+    }
+}

@@ -208,6 +208,16 @@ fn its_copies_stop_counting_before_anything_is_erased() {
 
 // ----- for real -------------------------------------------------------------------------------
 
+/// The same drive, wherever it is now.
+fn v_now(i: &Image, v: &Volume) -> Volume {
+    let d = i.disk();
+    let p = d.parts.iter().find(|p| !p.reserved).unwrap();
+    Volume {
+        mount: p.mount.clone().unwrap(),
+        ..v.clone()
+    }
+}
+
 /// A virtual disk, attached for as long as this exists.
 struct Image {
     at: String,
@@ -293,6 +303,96 @@ impl Image {
     }
 }
 
+/// What somebody without administrator rights sees of a disk. Windows shows them less.
+#[cfg(windows)]
+fn seen_by_anyone(at: &str, dir: &Path) -> Disk {
+    let to = dir.join("disks.json");
+    let _ = fs::remove_file(&to);
+    let o = std::process::Command::new("runas")
+        .arg("/trustlevel:0x20000")
+        .arg(format!(
+            "\"{}\" --disks \"{}\"",
+            env!("CARGO_BIN_EXE_ditto"),
+            to.display()
+        ))
+        .output()
+        .unwrap();
+    eprintln!("runas: {}", String::from_utf8_lossy(&o.stdout));
+    for _ in 0..120 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let v = fs::read(&to).ok();
+        if let Some(v) = v.and_then(|b| serde_json::from_slice::<Vec<Disk>>(&b).ok()) {
+            assert!(v.iter().any(|d| d.system));
+            return v.into_iter().find(|d| d.at == at).unwrap();
+        }
+    }
+    panic!("no list came back");
+}
+
+impl Image {
+    /// Spoils the map of what's in use on an exFAT part, as a bad cable or sector would.
+    fn damage(&self) {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        #[cfg(windows)]
+        let run = |t: &str| {
+            let o = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", t])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        #[cfg(windows)]
+        run(&format!("Set-Disk -Number {} -IsOffline $true", self.at));
+        #[cfg(not(windows))]
+        let run = |t: &str| {
+            let o = std::process::Command::new("diskutil")
+                .args([t, &self.at])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        };
+        #[cfg(not(windows))]
+        run("unmountDisk");
+        let p = if cfg!(windows) {
+            format!(r"\\.\PhysicalDrive{}", self.at)
+        } else {
+            format!("/dev/r{}", self.at)
+        };
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(p)
+            .unwrap();
+        let mut b = vec![0u8; 1 << 20];
+        let mut done = false;
+        for start in 0..300u64 {
+            f.seek(SeekFrom::Start(start << 20)).unwrap();
+            f.read_exact(&mut b).unwrap();
+            if &b[3..11] != b"EXFAT   " {
+                continue;
+            }
+            let heap = u32::from_le_bytes(b[88..92].try_into().unwrap()) as u64;
+            let at = (start << 20) + (heap << b[108]);
+            let edge = at >> 12 << 12;
+            f.seek(SeekFrom::Start(edge)).unwrap();
+            f.read_exact(&mut b[..8192]).unwrap();
+            let i = (at - edge) as usize;
+            b[i..i + 900].fill(0x5a);
+            f.seek(SeekFrom::Start(edge)).unwrap();
+            f.write_all(&b[..8192]).unwrap();
+            done = true;
+            break;
+        }
+        assert!(done);
+        drop(f);
+        #[cfg(windows)]
+        run(&format!("Set-Disk -Number {} -IsOffline $false", self.at));
+        #[cfg(not(windows))]
+        run("mountDisk");
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 impl Drop for Image {
     fn drop(&mut self) {
         #[cfg(windows)]
@@ -337,6 +437,11 @@ fn a_real_disk_is_formatted_named_and_used() {
     let d = i.disk();
     assert!(d.raw && d.parts.is_empty() && !d.system, "{d:#?}");
     assert!(format::blank(&d.at, d.size).unwrap());
+    #[cfg(windows)]
+    {
+        let u = seen_by_anyone(&i.at, t.dir.path());
+        assert!(d.changed_since(&u).is_none(), "{u:#?} {d:#?}");
+    }
     // Without the test's own permission, an image isn't touched; nor is a disk that changed.
     assert!(
         !format::erase_now(&job(&d, Fs::ExFat), false)
@@ -431,6 +536,18 @@ fn a_real_disk_is_formatted_named_and_used() {
     assert!(r.drives.iter().all(|d| r.complete(d)), "{r:?}");
     // Now it holds one of only two copies, so it can't be formatted.
     let d = i.disk();
+    #[cfg(windows)]
+    {
+        let u = seen_by_anyone(&i.at, t.dir.path());
+        assert!(
+            u.parts.iter().any(|p| p.mount.as_ref() == Some(&v.mount)),
+            "{u:#?}"
+        );
+        assert!(d.changed_since(&u).is_none(), "{u:#?} {d:#?}");
+    }
+    let h = ditto::health::check_now(&v.mount).unwrap();
+    eprintln!("{h:#?}");
+    assert!(h.good() && h.files == Some(true), "{h:?}");
     assert!(
         !d.raw && d.parts.iter().any(|p| !p.reserved && p.mount.is_some()),
         "{d:#?}"
@@ -471,6 +588,28 @@ fn a_real_disk_is_formatted_named_and_used() {
         put(&v.mount, "test.txt", b"works");
         fs::remove_file(v.mount.join("test.txt")).unwrap();
         assert!(t.cat().entry_at(id, "Lantern").unwrap().is_none());
+    }
+    // A damaged one is noticed, and the check leaves it the way it is.
+    let (_, v) = go(
+        &i.disk(),
+        Fs::ExFat,
+        "Backup20 A",
+        false,
+        &[(id, v_now(&i, &v))],
+    )
+    .unwrap();
+    put(&v.mount, "a.bin", &big(7, 2_000_000));
+    i.damage();
+    let v = v_now(&i, &v);
+    for _ in 0..2 {
+        let h = ditto::health::check_now(&v.mount).unwrap();
+        eprintln!("{h:#?}");
+        assert!(!h.good() && h.files == Some(false), "{h:?}");
+    }
+    if cfg!(windows) {
+        let exe = Path::new(env!("CARGO_BIN_EXE_ditto"));
+        let h = ditto::health::as_admin(exe, &t.dir.path().join("h"), &v.mount).unwrap();
+        assert!(!h.good(), "{h:?}");
     }
     if cfg!(target_os = "macos") {
         let v = i

@@ -96,6 +96,14 @@ fn cli(args: &[String]) -> Result<()> {
         // Started again by DITTO itself, with administrator rights.
         return ditto::format::helper(&PathBuf::from(job));
     }
+    if let Some(job) = value("--drive-health") {
+        return ditto::health::helper(&PathBuf::from(job));
+    }
+    // What DITTO sees of the disks, for a file, because a window has nowhere to print it.
+    if let Some(to) = value("--disks") {
+        let all = ditto::format::all()?;
+        return Ok(std::fs::write(to, serde_json::to_vec_pretty(&all)?)?);
+    }
     if let Some(zip) = value("--sign") {
         return sign(&PathBuf::from(zip));
     }

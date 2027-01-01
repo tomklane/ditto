@@ -92,6 +92,29 @@ impl Fs {
     }
 }
 
+impl Disk {
+    /// Is this still what somebody looked at and agreed to erase? An ordinary person on Windows
+    /// can't see every partition, so one that turns up now that has the rights stops it.
+    pub fn changed_since(&self, seen: &Disk) -> Option<&'static str> {
+        let only = |d: &Disk| Disk {
+            parts: vec![],
+            ..d.clone()
+        };
+        let yours =
+            |d: &Disk| -> Vec<Part> { d.parts.iter().filter(|p| !p.reserved).cloned().collect() };
+        let (now, then) = (yours(self), yours(seen));
+        if now.iter().any(|p| !then.contains(p) && p.mount.is_none()) {
+            return Some(
+                "There's another part on this disk that this computer can't open. It may hold \
+                 files from a Mac or another system",
+            );
+        }
+        let same = now.len() == then.len() && now.iter().all(|p| then.contains(p));
+        (only(self) != only(seen) || !same)
+            .then_some("The disk changed since DITTO looked at it. Look at it again")
+    }
+}
+
 /// The name a disk shows in Finder or File Explorer. exFAT only has room for 11 characters; the
 /// whole name is in DITTO's label.
 pub fn short_name(name: &str, fs: Fs) -> String {
@@ -124,7 +147,7 @@ pub fn list() -> Result<Vec<Disk>> {
 }
 
 #[cfg(windows)]
-fn powershell(script: &str) -> Result<String> {
+pub(crate) fn powershell(script: &str) -> Result<String> {
     use std::os::windows::process::CommandExt;
     // Given as encoded text, so nothing in it can be taken for something else on the way.
     let full = format!("$ProgressPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop'; {script}");
@@ -194,15 +217,34 @@ fn base64(b: &[u8]) -> String {
 pub fn all() -> Result<Vec<Disk>> {
     let t = powershell(
         r#"
+        # Only administrators may list partitions. Everybody else gets the ones with a letter.
+        $seen = @(Get-Partition -ErrorAction SilentlyContinue)
+        $link = @(); $part = @(); $vol = @{}
+        if ($seen.Count -eq 0) {
+            $part = @(Get-CimInstance Win32_DiskPartition)
+            $link = @(Get-CimInstance Win32_LogicalDiskToPartition)
+            Get-CimInstance Win32_LogicalDisk | ForEach-Object { $vol[$_.DeviceID] = $_ }
+        }
         $out = @(Get-Disk | ForEach-Object {
             $d = $_
-            $parts = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | ForEach-Object {
-                $p = $_
-                $v = $p | Get-Volume -ErrorAction SilentlyContinue
-                $l = if ($p.DriveLetter -and [int][char]$p.DriveLetter -ne 0) { "$($p.DriveLetter)" } else { "" }
-                [pscustomobject]@{ type="$($p.Type)"; size=[uint64]$p.Size; letter=$l;
-                    fs="$($v.FileSystem)"; label="$($v.FileSystemLabel)" }
-            })
+            if ($seen.Count -gt 0) {
+                $parts = @($seen | Where-Object DiskNumber -eq $d.Number | ForEach-Object {
+                    $p = $_
+                    $v = $p | Get-Volume -ErrorAction SilentlyContinue
+                    $l = if ($p.DriveLetter -and [int][char]$p.DriveLetter -ne 0) { "$($p.DriveLetter)" } else { "" }
+                    [pscustomobject]@{ type="$($p.Type)"; size=[uint64]$p.Size; letter=$l;
+                        fs="$($v.FileSystem)"; label="$($v.FileSystemLabel)" }
+                })
+            } else {
+                $parts = @($part | Where-Object DiskIndex -eq $d.Number | ForEach-Object {
+                    $p = $_
+                    $l = @($link | Where-Object { $_.Antecedent.DeviceID -eq $p.DeviceID } | ForEach-Object { $_.Dependent.DeviceID })[0]
+                    $v = if ($l) { $vol[$l] } else { $null }
+                    $t = if ("$($p.Type)" -eq "GPT: System") { "System" } else { "$($p.Type)" }
+                    [pscustomobject]@{ type=$t; size=[uint64]$p.Size; letter="$l".TrimEnd(':');
+                        fs="$($v.FileSystem)"; label="$($v.VolumeName)" }
+                })
+            }
             [pscustomobject]@{ number="$($d.Number)"; name="$($d.FriendlyName)".Trim();
                 serial=("$($d.SerialNumber)".Trim() + "|" + "$($d.UniqueId)".Trim()); size=[uint64]$d.Size;
                 bus="$($d.BusType)"; system=([bool]$d.IsBoot -or [bool]$d.IsSystem);
@@ -321,12 +363,15 @@ fn diskutil(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn info(at: &str) -> Result<serde_json::Value> {
+    plist(&diskutil(&["info", "-plist", at])?)
+}
+
 /// Every disk, whatever it is.
 #[cfg(target_os = "macos")]
 pub fn all() -> Result<Vec<Disk>> {
     let v = plist(&diskutil(&["list", "-plist"])?)?;
-    let info =
-        |at: &str| -> Result<serde_json::Value> { plist(&diskutil(&["info", "-plist", at])?) };
     let root = info("/")?;
     let text = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
     let whole = |at: &str| -> String {
@@ -724,10 +769,8 @@ pub fn erase_now(j: &Job, images: bool) -> Result<PathBuf, Failed> {
         .iter()
         .find(|d| d.at == j.disk.at)
         .ok_or_else(|| before("The disk isn't there any more"))?;
-    if *d != j.disk {
-        return Err(before(
-            "The disk changed since DITTO looked at it. Look at it again",
-        ));
+    if let Some(why) = d.changed_since(&j.disk) {
+        return Err(before(why));
     }
     if d.system || (d.image && !images) || (cfg!(target_os = "macos") && d.internal && !images) {
         return Err(before("This disk can't be formatted here"));
@@ -858,7 +901,7 @@ pub fn erase_as_admin(exe: &Path, dir: &Path, j: &Job) -> Result<PathBuf, Failed
     let answer = file.with_extension("answer");
     let r = (|| -> Result<Answer> {
         disk::write_small(&file, &serde_json::to_vec(j)?)?;
-        elevate(exe, &file)?;
+        elevate(exe, "--format-disk", &file)?;
         serde_json::from_slice(&fs::read(&answer).context("The formatter left no answer")?)
             .context("The formatter left no answer")
     })();
@@ -887,10 +930,10 @@ pub fn erase_as_admin(exe: &Path, dir: &Path, j: &Job) -> Result<PathBuf, Failed
 }
 
 #[cfg(windows)]
-fn elevate(exe: &Path, job: &Path) -> Result<()> {
+pub(crate) fn elevate(exe: &Path, what: &str, job: &Path) -> Result<()> {
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
     powershell(&format!(
-        "Start-Process -FilePath '{}' -ArgumentList '--format-disk','\"{}\"' -Verb RunAs -Wait -WindowStyle Hidden",
+        "Start-Process -FilePath '{}' -ArgumentList '{what}','\"{}\"' -Verb RunAs -Wait -WindowStyle Hidden",
         q(exe),
         q(job)
     ))
@@ -898,7 +941,7 @@ fn elevate(exe: &Path, job: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn elevate(exe: &Path, job: &Path) -> Result<()> {
+pub(crate) fn elevate(exe: &Path, what: &str, job: &Path) -> Result<()> {
     let q = |p: &Path| {
         p.display()
             .to_string()
@@ -908,7 +951,7 @@ fn elevate(exe: &Path, job: &Path) -> Result<()> {
     let o = Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(format!(
-            "do shell script quoted form of \"{}\" & \" --format-disk \" & quoted form of \"{}\" with prompt \"DITTO wants to check that the new disk is blank, then format it.\" with administrator privileges",
+            "do shell script quoted form of \"{}\" & \" {what} \" & quoted form of \"{}\" with prompt \"DITTO wants to check that the new disk is blank, then format it.\" with administrator privileges",
             q(exe),
             q(job)
         ))
@@ -920,8 +963,8 @@ fn elevate(exe: &Path, job: &Path) -> Result<()> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn elevate(_: &Path, _: &Path) -> Result<()> {
-    bail!("This computer can't format disks")
+pub(crate) fn elevate(_: &Path, _: &str, _: &Path) -> Result<()> {
+    bail!("This computer can't do that")
 }
 
 // ----- from start to finish -------------------------------------------------------------------
@@ -1097,6 +1140,39 @@ mod tests {
         assert_eq!(base64(b"M"), "TQ==");
         let e = "#< CLIXML\r\n<Objs><S S=\"Error\">Access denied_x000D__x000A_</S><S S=\"Error\">At line 1</S></Objs>";
         assert_eq!(plain_error(e), "Access denied");
+    }
+
+    #[test]
+    fn a_disk_has_to_be_the_one_that_was_looked_at() {
+        let part = |m: Option<&str>, reserved| Part {
+            size: 5,
+            fs: "exFAT".into(),
+            label: "X".into(),
+            mount: m.map(PathBuf::from),
+            reserved,
+        };
+        let seen = Disk {
+            at: "2".into(),
+            size: 9,
+            parts: vec![part(Some("E:"), false)],
+            ..Default::default()
+        };
+        let now = |f: &dyn Fn(&mut Disk)| {
+            let mut d = seen.clone();
+            f(&mut d);
+            d.changed_since(&seen)
+        };
+        assert!(now(&|_| {}).is_none());
+        // What only administrators see doesn't matter when it's small and reserved.
+        assert!(now(&|d| d.parts.push(part(None, true))).is_none());
+        assert!(now(&|d| d.parts.push(part(None, false)))
+            .unwrap()
+            .contains("another part"));
+        assert!(now(&|d| d.parts.push(part(Some("F:"), false))).is_some());
+        assert!(now(&|d| d.parts.clear()).is_some());
+        assert!(now(&|d| d.parts[0].label = "Y".into()).is_some());
+        assert!(now(&|d| d.size = 8).is_some());
+        assert!(now(&|d| d.raw = true).is_some());
     }
 
     #[test]
