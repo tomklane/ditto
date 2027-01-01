@@ -517,6 +517,28 @@ impl Catalog {
     }
 
     /// Removes a drive from the index. The disk itself isn't touched.
+    /// The disk was erased. The drive stays in the list, with nothing on it and no label.
+    pub fn emptied(&mut self, id: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for t in [
+            "entries",
+            "listed",
+            "problems",
+            "scans",
+            "changes",
+            "read_files",
+        ] {
+            tx.execute(&format!("DELETE FROM {t} WHERE drive=?1"), [id])?;
+        }
+        tx.execute(
+            "UPDATE drives SET label_id='', disk='', ids='', scanned=0, files=0, size=0,
+                check_from=0 WHERE id=?1",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn forget_drive(&mut self, id: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         for t in [

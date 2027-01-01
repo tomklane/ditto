@@ -21,6 +21,9 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
+        env:
+          # Formats a virtual disk for real. Only ever set on these throwaway machines.
+          DITTO_REAL_FORMAT: "1"
       - name: Build for Apple Silicon and Intel
         run: |
           cargo build --release --target aarch64-apple-darwin
@@ -60,6 +63,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release
+        env:
+          # Formats a virtual disk for real. Only ever set on these throwaway machines.
+          DITTO_REAL_FORMAT: "1"
       - run: cargo build --release
       - shell: pwsh
         run: |

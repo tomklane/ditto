@@ -231,7 +231,7 @@ fn list(item: &Path, cancel: &AtomicBool) -> Result<Listing> {
 }
 
 /// The fingerprint DITTO already has for a file or sequence, if it hasn't changed since.
-fn known_hash(
+pub(crate) fn known_hash(
     cat: &Catalog,
     tree: &HashMap<String, crate::catalog::Entry>,
     drive: i64,

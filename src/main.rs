@@ -92,6 +92,10 @@ fn cli(args: &[String]) -> Result<()> {
         let _ = Catalog::open(&path)?;
         return ditto::mcp::serve(&path, std::io::stdin().lock(), std::io::stdout().lock());
     }
+    if let Some(job) = value("--format-disk") {
+        // Started again by DITTO itself, with administrator rights.
+        return ditto::format::helper(&PathBuf::from(job));
+    }
     if let Some(zip) = value("--sign") {
         return sign(&PathBuf::from(zip));
     }
