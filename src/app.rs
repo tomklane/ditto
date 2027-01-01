@@ -3,10 +3,11 @@
 use crate::theme::{self, ACCENT, BAD, DIM, GOOD, LINE, PANEL, SELECTED, WARN};
 use anyhow::Result;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use ditto::catalog::{Catalog, Copies, Drive, Duplicate, Entry, Found, Project, Role};
+use ditto::catalog::{Catalog, Drive, Duplicate, Entry, Found, Project, Role};
 use ditto::jobs::{self, Job, Kind, Outcome};
 use ditto::scan::{join, DIR, FILE, LINK, SEQUENCE};
 use ditto::sheet::{self, ListedDrive};
+use ditto::standing::Standing;
 use ditto::update::{self, Prefs, Release};
 use ditto::util::{self, count, date, date_time, plural, size};
 use ditto::volumes::{self, Volume};
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod pages;
+mod reorganize;
 mod work;
 use work::Do;
 
@@ -29,21 +32,22 @@ const RESULTS: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum View {
-    Drives,
-    Projects,
-    Duplicates,
-    Search,
-    Sort,
     Backup,
-    Delete,
+    Index,
+    /// One drive, folder by folder.
+    Drives,
+    Duplicates,
+    /// Making space on a working drive.
+    Space,
     Reorganize,
+    Resolve,
 }
 
 type SearchHits = (Vec<Found>, Vec<(i64, String, String)>);
 
 enum Msg {
     Search(u64, Result<SearchHits, String>),
-    Projects(Result<Vec<Project>, String>),
+    Projects(Result<(Vec<Project>, Standing), String>),
     Duplicates(Result<Vec<Duplicate>, String>),
     Update(Result<Option<Release>, String>, bool),
     UpdateReady(Result<PathBuf, String>),
@@ -71,12 +75,8 @@ enum Dialog {
         error: String,
     },
     Erase(Vec<String>),
-    Pick {
-        library: String,
-        rows: Vec<work::PickRow>,
-        filter: String,
-        failed: Vec<String>,
-    },
+    /// Really delete: (files, bytes, after a compare).
+    Clear(u64, u64, bool),
     Relinked(ditto::resolve::Relinked),
     /// A new signing key: (private, public).
     Key(String, String),
@@ -117,6 +117,8 @@ enum Todo {
     Dialog(Dialog),
     Report(i64),
     Work(Do),
+    Show(View),
+    Say(String),
     Label(Volume, Option<String>),
     ChooseFolder,
     ChooseList,
@@ -148,7 +150,8 @@ pub struct App {
     searching: bool,
     hits: SearchHits,
     projects: Option<Vec<Project>>,
-    project_filter: String,
+    /// The projects match what's in the index now.
+    fresh: bool,
     duplicates: Option<Vec<Duplicate>>,
     loading: bool,
     open_group: Option<usize>,
@@ -159,6 +162,7 @@ pub struct App {
     update_note: String,
     updating: Option<(Arc<Mutex<f32>>, Arc<AtomicBool>)>,
     work: work::State,
+    index: pages::Index,
     quitting: bool,
 }
 
@@ -194,7 +198,7 @@ impl App {
             folders: vec![],
             drives: vec![],
             jobs: vec![],
-            view: View::Drives,
+            view: View::Backup,
             drive: None,
             folder: None,
             crumbs: vec![],
@@ -210,7 +214,7 @@ impl App {
             searching: false,
             hits: (vec![], vec![]),
             projects: None,
-            project_filter: String::new(),
+            fresh: false,
             duplicates: None,
             loading: false,
             open_group: None,
@@ -224,6 +228,7 @@ impl App {
                 let _ = std::fs::remove_dir_all(work::sorting_dir());
                 Default::default()
             },
+            index: Default::default(),
             quitting: false,
         };
         app.reload();
@@ -232,12 +237,15 @@ impl App {
         }
         // For screenshots and tests: open on a given view.
         match std::env::var("DITTO_VIEW").as_deref() {
-            Ok("projects") => app.show(View::Projects),
+            Ok("index") => app.show(View::Index),
+            Ok("drives") => app.show(View::Drives),
+            Ok("resolve") => app.show(View::Resolve),
             Ok("duplicates") => app.show(View::Duplicates),
-            Ok("sort") => app.show(View::Sort),
+            Ok("reorganize") => app.show(View::Reorganize),
+            Ok(p) if p.starts_with("space:") => app.do_work(Do::MakeSpace(vec![p[6..].into()])),
+            Ok(p) if p.starts_with("add:") => app.do_work(Do::AddSource(p[4..].into())),
             Ok(p) if p.starts_with("sort:") => app.do_work(Do::SortHere(p[5..].into())),
             Ok("backup") => app.show(View::Backup),
-            Ok("delete") => app.show(View::Delete),
             Ok("settings") => app.dialog = Some(Dialog::Settings),
             Ok(q) if q.starts_with("reorganize:") => {
                 if let Some(d) = app.drives.first().map(|d| d.id) {
@@ -285,7 +293,8 @@ impl App {
             Ok(d) => self.drives = d,
             Err(e) => self.fail(e),
         }
-        self.projects = None;
+        // The old rows stay until the new ones are ready.
+        self.fresh = false;
         self.duplicates = None;
         self.open_group = None;
         self.reload_work();
@@ -297,11 +306,10 @@ impl App {
             self.open(d, keep, None);
         }
         let v = self.view;
-        if v == View::Search {
+        if !self.query.trim().is_empty() {
             self.search();
-        } else {
-            self.show(v);
         }
+        self.show(v);
     }
 
     fn open(&mut self, drive: i64, folder: Option<i64>, select: Option<i64>) {
@@ -346,7 +354,7 @@ impl App {
             }
         }
         let need = match v {
-            View::Projects => self.projects.is_none(),
+            View::Index | View::Reorganize | View::Resolve => !self.fresh,
             View::Duplicates => self.duplicates.is_none(),
             _ => false,
         };
@@ -361,8 +369,12 @@ impl App {
         );
         std::thread::spawn(move || {
             let cat = Catalog::open(&path).map_err(|e| e.to_string());
-            let _ = tx.send(if v == View::Projects {
-                Msg::Projects(cat.and_then(|c| c.projects().map_err(|e| e.to_string())))
+            let _ = tx.send(if v != View::Duplicates {
+                Msg::Projects(cat.and_then(|c| {
+                    c.projects()
+                        .and_then(|p| Ok((p, ditto::standing::all(&c)?)))
+                        .map_err(|e| e.to_string())
+                }))
             } else {
                 Msg::Duplicates(cat.and_then(|c| c.duplicates().map_err(|e| e.to_string())))
             });
@@ -376,12 +388,10 @@ impl App {
         if self.query.trim().is_empty() {
             self.searching = false;
             self.hits = (vec![], vec![]);
-            if self.view == View::Search {
-                self.view = View::Drives;
-            }
+            self.index.stale();
             return;
         }
-        self.view = View::Search;
+        self.view = View::Index;
         self.searching = true;
         let (no, q) = (self.query_no, self.query.clone());
         let (tx, ctx, path) = (
@@ -732,7 +742,10 @@ impl App {
                 Msg::Search(no, r) if no == self.query_no => {
                     self.searching = false;
                     match r {
-                        Ok(h) => self.hits = h,
+                        Ok(h) => {
+                            self.hits = h;
+                            self.index.stale();
+                        }
                         Err(e) => self.fail(e),
                     }
                 }
@@ -740,9 +753,15 @@ impl App {
                 Msg::Projects(r) => {
                     self.loading = false;
                     match r {
-                        Ok(p) => self.projects = Some(p),
+                        Ok((p, s)) => {
+                            self.projects = Some(p);
+                            self.index.standing = s;
+                            self.fresh = true;
+                            self.index.stale();
+                        }
                         Err(e) => {
                             self.projects = Some(vec![]);
+                            self.fresh = true;
                             self.fail(e)
                         }
                     }
@@ -799,14 +818,15 @@ impl App {
             );
             ui.add_space(18.0);
             for (v, t) in [
-                (View::Drives, "Drives"),
-                (View::Projects, "Projects"),
-                (View::Duplicates, "Duplicates"),
-                (View::Sort, "Sort"),
-                (View::Backup, "Back up"),
-                (View::Delete, "Delete"),
+                (View::Backup, "Backup"),
+                (View::Index, "Index"),
+                (View::Reorganize, "Reorganize"),
+                (View::Resolve, "Resolve"),
             ] {
-                if tab(ui, t, self.view == v).clicked() {
+                let on = self.view == v
+                    || v == View::Index
+                        && matches!(self.view, View::Drives | View::Duplicates | View::Space);
+                if tab(ui, t, on).clicked() {
                     self.show(v);
                 }
             }
@@ -994,13 +1014,63 @@ impl App {
                     ui.label(RichText::new("Your drives").small().color(DIM));
                 }
                 ui.spacing_mut().item_spacing.y = 2.0;
+                if !self.drives.is_empty()
+                    && ui
+                        .selectable_label(self.view == View::Index, "Everything, on every drive")
+                        .clicked()
+                {
+                    todo.push(Todo::Show(View::Index));
+                }
                 for d in &self.drives {
-                    let plugged = self.volume_of(d, &mounted).is_some();
-                    if drive_row(ui, d, plugged, self.drive == Some(d.id)).clicked() {
+                    let vol = self.volume_of(d, &mounted);
+                    let on = self.view == View::Drives && self.drive == Some(d.id);
+                    let r = drive_row(ui, d, vol.is_some(), on);
+                    if r.clicked() {
                         todo.push(Todo::Open(d.id, None, None));
                     }
+                    r.context_menu(|ui| self.drive_menu(ui, d, vol, todo));
                 }
             });
+    }
+
+    fn drive_menu(&self, ui: &mut Ui, d: &Drive, vol: Option<&Volume>, todo: &mut Vec<Todo>) {
+        ui.set_min_width(210.0);
+        let idle = vol.is_some_and(|v| !self.busy(&v.mount));
+        if ui
+            .add_enabled(idle, egui::Button::new("Scan again"))
+            .clicked()
+        {
+            todo.push(Todo::Start(Kind::Scan, d.id));
+            ui.close();
+        }
+        if ui
+            .add_enabled(idle && d.is_scanned(), egui::Button::new("Full verify"))
+            .on_hover_text("Reads every file and compares it with its hash")
+            .clicked()
+        {
+            todo.push(Todo::Start(Kind::Check, d.id));
+            ui.close();
+        }
+        if ui.button("Report").clicked() {
+            todo.push(Todo::Report(d.id));
+            ui.close();
+        }
+        if ui.button("Details…").clicked() {
+            todo.push(Todo::Dialog(Dialog::Edit {
+                id: d.id,
+                name: d.name.clone(),
+                location: d.location.clone(),
+                notes: d.notes.clone(),
+                role: d.role,
+                error: String::new(),
+            }));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Remove from the index…").clicked() {
+            todo.push(Todo::Dialog(Dialog::Forget(d.id, d.name.clone())));
+            ui.close();
+        }
     }
 
     fn drives_view(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
@@ -1479,7 +1549,7 @@ impl App {
                             .on_hover_text("See whether this can safely be deleted")
                             .clicked()
                         {
-                            todo.push(Todo::Work(Do::AddItem(v.mount.join(&rel))));
+                            todo.push(Todo::Work(Do::MakeSpace(vec![v.mount.join(&rel)])));
                         }
                     }
                     if let Some(v) = vol {
@@ -1515,142 +1585,6 @@ impl App {
                     ui.add_space(4.0);
                     place(ui, f, *sure, todo);
                 }
-            });
-    }
-
-    // ----- projects -------------------------------------------------------------------------
-
-    fn projects_view(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
-        ui.add_space(12.0);
-        let Some(all) = &self.projects else {
-            working(ui, "Gathering projects");
-            return;
-        };
-        ui.horizontal(|ui| {
-            ui.heading("Projects");
-            ui.label(
-                RichText::new("The top-level folders on every drive, grouped by name").color(DIM),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.project_filter)
-                        .hint_text("Filter")
-                        .margin(egui::Margin::symmetric(9, 5))
-                        .desired_width(200.0),
-                );
-            });
-        });
-        ui.add_space(8.0);
-        if all.is_empty() {
-            empty(
-                ui,
-                "No projects yet",
-                "Index a drive, or import your old backup list, and its folders appear here.",
-            );
-            return;
-        }
-        let f = self.project_filter.to_lowercase();
-        let shown: Vec<&Project> = all
-            .iter()
-            .filter(|p| {
-                f.is_empty()
-                    || p.places.iter().any(|x| {
-                        x.name.to_lowercase().contains(&f)
-                            || x.drive_name.to_lowercase().contains(&f)
-                    })
-            })
-            .collect();
-        TableBuilder::new(ui)
-            .id_salt("projects")
-            .striped(true)
-            .sense(Sense::hover())
-            .auto_shrink([false, false])
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::remainder().at_least(200.0).clip(true))
-            .column(Column::exact(100.0))
-            .column(Column::exact(116.0))
-            .column(Column::exact(90.0))
-            .column(Column::exact(80.0))
-            .column(Column::exact(100.0))
-            .column(Column::initial(400.0).at_least(200.0).clip(true))
-            .header(26.0, |mut h| {
-                h.col(|ui| head(ui, "Project", false));
-                h.col(|ui| head(ui, "Status", false));
-                h.col(|_| {});
-                h.col(|ui| head(ui, "Size", true));
-                h.col(|ui| head(ui, "Files", true));
-                h.col(|ui| head(ui, "Newest file", true));
-                h.col(|ui| head(ui, "   Drives", false));
-            })
-            .body(|b| {
-                b.rows(ROW + 2.0, shown.len(), |mut row| {
-                    let p = shown[row.index()];
-                    let big = p
-                        .places
-                        .iter()
-                        .filter_map(|x| x.entry.as_ref())
-                        .max_by_key(|e| e.size);
-                    row.col(|ui| {
-                        ui.add_space(4.0);
-                        icon(ui, DIR, if big.is_some() { ACCENT } else { DIM });
-                        ui.add(egui::Label::new(&p.title).truncate());
-                    });
-                    row.col(|ui| {
-                        let c = match p.copies {
-                            Copies::NotScanned | Copies::NotChecked => DIM,
-                            Copies::Checked(0) => WARN,
-                            Copies::Checked(1) => theme::TEXT,
-                            Copies::Checked(_) => GOOD,
-                        };
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(p.copies.label()).color(c));
-                    });
-                    row.col(|ui| {
-                        if p.differs {
-                            ui.label(RichText::new("Contents differ").color(WARN)).on_hover_text(
-                                "The folders share a name, but the files inside aren't the same on \
-                                 every drive.",
-                            );
-                        }
-                    });
-                    row.col(|ui| {
-                        right(
-                            ui,
-                            &big.map(|e| size(e.size)).unwrap_or_default(),
-                            theme::TEXT,
-                        )
-                    });
-                    row.col(|ui| right(ui, &big.map(|e| count(e.files)).unwrap_or_default(), DIM));
-                    row.col(|ui| right(ui, &big.map(|e| date(e.mtime)).unwrap_or_default(), DIM));
-                    row.col(|ui| {
-                        ui.add_space(12.0);
-                        for x in &p.places {
-                            if ui
-                                .add(egui::Link::new(RichText::new(&x.drive_name).color(ACCENT)))
-                                .clicked()
-                            {
-                                todo.push(Todo::Open(
-                                    x.drive,
-                                    x.entry.as_ref().map(|e| e.id),
-                                    None,
-                                ));
-                            }
-                        }
-                        let first = p
-                            .places
-                            .iter()
-                            .find(|x| x.entry.is_some() && x.role == Role::Backup);
-                        if let Some(x) = first {
-                            if ui
-                                .add(egui::Button::new("Reorganize…").small())
-                                .on_hover_text("Sort this project into the standard folders")
-                                .clicked()
-                            {
-                                todo.push(Todo::Work(Do::Reorganize(x.drive, x.name.clone())));
-                            }
-                        }
-                    });
-                });
             });
     }
 
@@ -1729,113 +1663,6 @@ impl App {
 
     // ----- search ---------------------------------------------------------------------------
 
-    fn search_view(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
-        ui.add_space(12.0);
-        let (found, listed) = &self.hits;
-        ui.horizontal(|ui| {
-            ui.heading("Search");
-            if self.searching {
-                ui.spinner();
-            } else {
-                let n = found.len() + listed.len();
-                let t = if n >= RESULTS {
-                    format!(
-                        "First {} matches. Add another word to narrow it down.",
-                        count(n as u64)
-                    )
-                } else {
-                    plural(n as u64, "match", "matches")
-                };
-                ui.label(RichText::new(t).color(DIM));
-            }
-        });
-        ui.add_space(6.0);
-        if found.is_empty() && listed.is_empty() {
-            if !self.searching {
-                empty(
-                    ui,
-                    "Nothing found",
-                    "Search looks at file and folder names on every indexed drive. Try fewer letters.",
-                );
-            }
-            return;
-        }
-        let wide = (ui.available_width() * 0.36).max(240.0);
-        TableBuilder::new(ui)
-            .id_salt("results")
-            .striped(true)
-            .sense(Sense::click())
-            .auto_shrink([false, false])
-            .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::exact(wide).clip(true))
-            .column(Column::exact(130.0))
-            .column(Column::exact(90.0))
-            .column(Column::exact(100.0))
-            .column(Column::remainder().at_least(160.0).clip(true))
-            .header(26.0, |mut h| {
-                h.col(|ui| head(ui, "Name", false));
-                h.col(|ui| head(ui, "Drive", false));
-                h.col(|ui| head(ui, "Size", true));
-                h.col(|ui| head(ui, "Newest file", true));
-                h.col(|ui| head(ui, "   In folder", false));
-            })
-            .body(|b| {
-                b.rows(ROW, found.len() + listed.len(), |mut row| {
-                    let i = row.index();
-                    if let Some(f) = found.get(i) {
-                        row.col(|ui| {
-                            ui.add_space(4.0);
-                            icon(ui, f.entry.kind, ACCENT);
-                            ui.add(egui::Label::new(&f.entry.name).truncate());
-                            if !f.was.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("was {}", f.was)).small().color(DIM),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.add_space(4.0);
-                            ui.add(egui::Label::new(&f.drive_name).truncate());
-                        });
-                        row.col(|ui| right(ui, &size(f.entry.size), theme::TEXT));
-                        row.col(|ui| right(ui, &date(f.entry.mtime), DIM));
-                        row.col(|ui| {
-                            ui.add_space(12.0);
-                            ui.add(
-                                egui::Label::new(RichText::new(&f.folder).color(DIM)).truncate(),
-                            );
-                        });
-                        if row.response().clicked() {
-                            todo.push(Todo::Open(f.entry.drive, f.entry.parent, Some(f.entry.id)));
-                        }
-                    } else {
-                        let (drive, name, folder) = &listed[i - found.len()];
-                        row.col(|ui| {
-                            ui.add_space(4.0);
-                            icon(ui, DIR, DIM);
-                            ui.add(egui::Label::new(folder).truncate());
-                        });
-                        row.col(|ui| {
-                            ui.add_space(4.0);
-                            ui.label(name);
-                        });
-                        row.col(|_| {});
-                        row.col(|_| {});
-                        row.col(|ui| {
-                            ui.add_space(12.0);
-                            ui.label(RichText::new("From your list, drive not scanned").color(DIM));
-                        });
-                        if row.response().clicked() {
-                            todo.push(Todo::Open(*drive, None, None));
-                        }
-                    }
-                });
-            });
-    }
-
     // ----- dialogs --------------------------------------------------------------------------
 
     fn dialogs(&mut self, ctx: &egui::Context, todo: &mut Vec<Todo>) {
@@ -1847,7 +1674,7 @@ impl App {
             .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(18))
             .show(ctx, |ui| {
             ui.set_width(match dlg {
-                Dialog::Report { .. } | Dialog::List(_) | Dialog::Pick { .. } => 640.0,
+                Dialog::Report { .. } | Dialog::List(_) => 640.0,
                 _ => 440.0,
             });
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1996,12 +1823,9 @@ impl App {
                     });
                 }
                 Dialog::Erase(ids) => keep = self.erase_dialog(ui, ids, todo),
-                Dialog::Pick {
-                    library,
-                    rows,
-                    filter,
-                    failed,
-                } => keep = self.pick_dialog(ui, library, rows, filter, failed, todo),
+                Dialog::Clear(files, bytes, compared) => {
+                    keep = self.clear_dialog(ui, *files, *bytes, *compared, todo)
+                }
                 Dialog::Relinked(r) => {
                     let bad = r.offline.len() + r.elsewhere.len();
                     ui.heading(if bad == 0 {
@@ -2470,6 +2294,8 @@ impl App {
                     });
                 }
                 Todo::Work(d) => self.do_work(d),
+                Todo::Show(v) => self.show(v),
+                Todo::Say(t) => self.say(t),
                 Todo::Label(vol, name) => {
                     let on = ditto::disk::read_label(&vol.mount);
                     let guess = name.or_else(|| self.could_be(&vol).into_iter().next());
@@ -2547,10 +2373,10 @@ impl eframe::App for App {
         egui::Panel::bottom("bottom")
             .frame(bar)
             .show(ui, |ui| self.bottom_bar(ui));
-        if self.view == View::Drives {
+        if matches!(self.view, View::Drives | View::Index) {
             egui::Panel::left("drives")
-                .default_size(290.0)
-                .size_range(230.0..=440.0)
+                .default_size(272.0)
+                .size_range(210.0..=440.0)
                 .frame(
                     egui::Frame::new()
                         .fill(PANEL)
@@ -2565,14 +2391,13 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(18, 0)),
             )
             .show(ui, |ui| match self.view {
+                View::Backup => self.backup_page(ui, &mut todo),
+                View::Index => self.index_page(ui, &mut todo),
                 View::Drives => self.drives_view(ui, &mut todo),
-                View::Projects => self.projects_view(ui, &mut todo),
                 View::Duplicates => self.duplicates_view(ui, &mut todo),
-                View::Search => self.search_view(ui, &mut todo),
-                View::Sort => self.sort_view(ui, &mut todo),
-                View::Backup => self.backup_view(ui, &mut todo),
-                View::Delete => self.delete_view(ui, &mut todo),
-                View::Reorganize => self.reorg_view(ui, &mut todo),
+                View::Space => self.space_page(ui, &mut todo),
+                View::Reorganize => self.reorganize_page(ui, &mut todo),
+                View::Resolve => self.resolve_page(ui, &mut todo),
             });
         if self.quitting && self.jobs.is_empty() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2583,7 +2408,11 @@ impl eframe::App for App {
                 self.dialog = Some(Dialog::Quit);
             }
         }
+        if self.dialog.is_none() {
+            self.dropped(ui, &mut todo);
+        }
         let ctx = ui.ctx().clone();
+        self.drop_hint(&ctx);
         self.dialogs(&ctx, &mut todo);
         self.act(todo);
     }

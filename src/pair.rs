@@ -6,6 +6,7 @@
 use crate::backup::{self, Backup, Report, Target};
 use crate::catalog::{same_time, Catalog, Entry, Hash, Role};
 
+use crate::reorg::Sorted;
 use crate::safety::{self, files_of, path_key};
 use crate::scan::{self, join, Progress, Seq, DIR, FILE, LINK, SEQUENCE};
 use crate::volumes::Volume;
@@ -435,6 +436,7 @@ fn homes(
         .filter_map(|(d, v)| Some((d, v.into_keys().next()?)))
         .collect();
     // The same layout on both sides, or sorted into other folders?
+    let clear = !out.is_empty();
     let same = out.iter().all(|(d, to)| *to == join(top, d))
         && m.same.iter().all(|(_, j)| {
             let p = &right[*j].path;
@@ -444,15 +446,126 @@ fn homes(
         .same
         .iter()
         .any(|(_, j)| right[*j].path.matches('/').count() == 1);
+    // A standard folder that's new has its own place, whatever the rest looks like.
+    for f in crate::reorg::FOLDERS {
+        out.entry(f.to_string()).or_insert_with(|| join(top, f));
+    }
     out.insert(
         String::new(),
-        if same && (loose || !out.is_empty()) {
+        if same && (loose || clear) {
             top.to_string()
         } else {
             join(top, crate::reorg::DOWNLOADS)
         },
     );
     out
+}
+
+/// Was this folder backed up before in another layout? Then new files go in with the old ones,
+/// instead of a second copy of everything under the old folder names. Goes by the index alone.
+pub fn same_place(
+    cat: &Catalog,
+    folder: &Path,
+    targets: &[i64],
+    cancel: &AtomicBool,
+) -> Result<Option<Sorted>> {
+    let Some(project) = folder.file_name().filter(|_| folder.is_dir()) else {
+        return Ok(None);
+    };
+    let project = project.to_string_lossy().into_owned();
+    let s = scan::scan(folder, &Progress::default(), cancel)?;
+    let mut paths: Vec<String> = Vec::with_capacity(s.nodes.len());
+    let mut left = Vec::new();
+    for n in &s.nodes {
+        let p = match n.parent {
+            Some(i) => join(&paths[i], &n.name),
+            None => join(&project, &n.name),
+        };
+        paths.push(p.clone());
+        if n.kind == FILE || n.kind == SEQUENCE {
+            left.push(Item {
+                path: p,
+                kind: n.kind,
+                size: n.size,
+                mtime: n.mtime,
+                files: n.files,
+                seq: n.seq.clone(),
+                hash: None,
+                checked: 0,
+            });
+        }
+    }
+    let inside = |p: &str| p[project.len() + 1..].to_string();
+    let up = |p: &str| p.rsplit_once('/').map(|x| x.0).unwrap_or("").to_string();
+    let mut found: Option<(String, HashMap<String, String>)> = None;
+    for d in targets {
+        let right = items_of(cat, *d)?;
+        let m = matchup(&left, &right);
+        let mut tops: HashMap<&str, usize> = HashMap::new();
+        for (_, j) in &m.same {
+            *tops
+                .entry(right[*j].path.split('/').next().unwrap_or(""))
+                .or_default() += 1;
+        }
+        // Most of it has to be there, in one project folder with another name.
+        let Some((top, n)) = tops.into_iter().max_by_key(|t| t.1) else {
+            return Ok(None);
+        };
+        if n * 2 < left.len() || path_key(top).to_lowercase() == path_key(&project).to_lowercase() {
+            return Ok(None);
+        }
+        let same: Vec<(usize, usize)> = m
+            .same
+            .iter()
+            .filter(|(_, j)| right[*j].path.starts_with(&format!("{top}/")))
+            .copied()
+            .collect();
+        let m = Match { same, ..m };
+        let mut votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
+        for (i, j) in &m.same {
+            *votes
+                .entry(up(&inside(&left[*i].path)))
+                .or_default()
+                .entry(up(&right[*j].path))
+                .or_default() += 1;
+        }
+        let dirs = homes(votes, &m, &right);
+        let mut map: HashMap<String, String> = dirs
+            .into_iter()
+            .map(|(d, to)| {
+                (
+                    if d.is_empty() {
+                        project.clone()
+                    } else {
+                        join(&project, &d)
+                    },
+                    to,
+                )
+            })
+            .collect();
+        for (i, j) in &m.same {
+            let (x, y) = (&left[*i], &right[*j]);
+            match &x.seq {
+                None => {
+                    map.insert(x.path.clone(), y.path.clone());
+                }
+                Some(q) => {
+                    for n in q.first..=q.last {
+                        if let Some(f) = q.frame_name(x.name(), n) {
+                            map.insert(join(&up(&x.path), &f), join(&up(&y.path), &f));
+                        }
+                    }
+                }
+            }
+        }
+        match &found {
+            None => found = Some((top.to_string(), map)),
+            // The drives have to agree, because every file goes to one place on both.
+            Some((_, f)) if *f == map => {}
+            Some(_) => return Ok(None),
+        }
+    }
+    Ok(found.map(|(top, map)| Sorted::known(&top, map)))
 }
 
 /// Copies whatever a compare found missing, and the newer version of what differs, to the drives

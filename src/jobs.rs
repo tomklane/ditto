@@ -2,11 +2,12 @@
 
 use crate::backup::{Lane, Report};
 use crate::catalog::{Catalog, Changes, Hash, Todo, UNREAD};
-use crate::delete::{Erased, Verdict};
+use crate::delete::{Cleared, Erased, Verdict};
 use crate::disk::{read_label, Awake, Buf};
 use crate::fingerprint;
+use crate::pair::{Against, Compared};
 use crate::reorg::{Moved, Plan};
-use crate::resolve::{Exported, Library, Relinked};
+use crate::resolve::{Exported, Footage, Library, Relinked};
 use crate::scan::{self, join, Progress};
 use crate::util::now;
 use crate::volumes::Volume;
@@ -24,6 +25,8 @@ pub enum Kind {
     /// Reading back copies that were written earlier.
     Verify,
     Compare,
+    /// Comparing a working folder with its backups, and copying what they're missing.
+    Finish,
     Delete,
     Mhl,
     Backup,
@@ -49,6 +52,7 @@ impl Kind {
             self,
             Kind::Sort
                 | Kind::Delete
+                | Kind::Finish
                 | Kind::Backup
                 | Kind::Hold
                 | Kind::PutBack
@@ -63,7 +67,7 @@ impl Kind {
             Kind::Scan => "Indexing",
             Kind::Fingerprint => "Fingerprinting",
             Kind::Check | Kind::Verify => "Verifying",
-            Kind::Compare => "Comparing",
+            Kind::Compare | Kind::Finish => "Comparing",
             Kind::Delete => "Deleting from",
             Kind::Mhl => "Checking the MHL of",
             Kind::Backup => "Backing up",
@@ -105,6 +109,12 @@ pub enum Outcome {
     BackedUp(Report),
     Reviewed(Vec<Verdict>),
     Held(Vec<Verdict>),
+    Compared(Compared),
+    /// (how it stands, something was copied first)
+    Against(Against, bool),
+    Cleared(Cleared),
+    Footage((String, String), Footage),
+    MhlChecked(PathBuf, crate::mhl::Checked),
     /// A suggested layout: (source, its own small index, drive in it, plan, sort it in place).
     Looked(PathBuf, PathBuf, i64, Plan, bool),
     /// Sorted where it was, and now here.

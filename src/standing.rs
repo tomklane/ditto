@@ -179,9 +179,13 @@ pub fn at(cat: &Catalog, now: i64) -> Result<Standing> {
     let mut names = Standing::default();
     let drives: HashMap<i64, _> = cat.drives()?.into_iter().map(|d| (d.id, d)).collect();
     names.drives = drives.values().map(|d| (d.id, d.name.clone())).collect();
-    names
-        .drives
-        .sort_by_cached_key(|d| crate::catalog::natural(&d.1));
+    // Working drives first: that's where things can be done with them.
+    names.drives.sort_by_cached_key(|d| {
+        (
+            drives[&d.0].role == Role::Backup,
+            crate::catalog::natural(&d.1),
+        )
+    });
     let mut trusted: HashSet<i64> = HashSet::new();
     for d in drives.values() {
         if d.role == Role::Backup

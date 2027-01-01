@@ -768,6 +768,29 @@ impl Catalog {
 
     // ----- fingerprints ---------------------------------------------------------------------
 
+    /// When the file in a folder that was checked longest ago was checked. 0 if one never was.
+    pub fn oldest_check(&self, e: &Entry) -> Result<i64> {
+        Ok(self.db.query_row(
+            "WITH RECURSIVE t(id, kind, checked) AS (
+                SELECT id, kind, checked FROM entries WHERE id=?1
+                UNION ALL
+                SELECT e.id, e.kind, e.checked FROM entries e JOIN t ON e.parent=t.id
+                    WHERE e.drive=?2)
+             SELECT COALESCE(MAX(MIN(checked),0),0) FROM t WHERE kind IN (1,2)",
+            params![e.id, e.drive],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// When the file on a drive that was checked longest ago was checked.
+    pub fn oldest_on(&self, drive: i64) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT COALESCE(MIN(checked),0) FROM entries WHERE drive=?1 AND kind IN (1,2) AND checked>0",
+            [drive],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Files on a drive that don't have a fingerprint yet.
     pub fn without_fingerprint(&self, drive: i64) -> Result<Vec<Todo>> {
         self.todo(drive, |e| e.hash.is_none())

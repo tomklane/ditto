@@ -434,6 +434,47 @@ fn a_compare_unlocks_a_delete_and_fills_in_what_is_missing() {
 }
 
 #[test]
+fn new_files_join_a_copy_that_was_sorted_before() {
+    let (t, p) = start();
+    by_hand(&t, &p);
+    for d in [A, B] {
+        let old = t.drive(d).join("Lantern S1");
+        let new = t.drive(d).join("2025-11_lantern_s1");
+        fs::create_dir_all(&new).unwrap();
+        fs::rename(old.join("cam"), new.join("01_cam_orig")).unwrap();
+        fs::rename(old.join("audio"), new.join("03_audio")).unwrap();
+        fs::rename(old.join("vfx"), new.join("08_vfx")).unwrap();
+        fs::rename(&old, new.join("12_documents")).unwrap();
+        t.scan(d);
+    }
+    put(&p, "05_resolve/grade.drp", b"drp");
+    put(&p, "cam/A003.mov", &big(8, 800));
+    let to = [t.id(A), t.id(B)];
+    let x = pair::same_place(&t.cat(), &p, &to, &no()).unwrap().unwrap();
+    let (db, pr) = (t.db(), Default::default());
+    let mut b = job(&t, &db, &pr, vec![p.clone()], vec![], &both(&t), true);
+    b.sorted.insert(p.clone(), x);
+    let r = backup::run(b).unwrap();
+    for d in &r.drives {
+        assert!(r.complete(d), "{r:?}");
+        assert_eq!((d.copied, d.replaced), (2, 0));
+    }
+    assert!(!t.drive(A).join("Lantern S1").exists());
+    let got = contents(&t.drive(B).join("2025-11_lantern_s1"));
+    assert!(got.contains_key("05_resolve/grade.drp") && got.contains_key("01_cam_orig/A003.mov"));
+    clear(&t, &p, false).unwrap();
+    assert!(!p.exists());
+    // Something else with a few equal files isn't taken for the same project.
+    let q = t.drive("work").join("Other");
+    put(&q, "a.mov", &big(20, 100));
+    put(&q, "b.mov", &big(21, 100));
+    put(&q, "notes.txt", b"notes");
+    assert!(pair::same_place(&t.cat(), &q, &to, &no())
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn missing_files_land_beside_their_neighbours_in_a_sorted_copy() {
     let (t, p) = start();
     by_hand(&t, &p);

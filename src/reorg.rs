@@ -844,6 +844,14 @@ pub struct Sorted {
 }
 
 impl Sorted {
+    /// A layout that's known already: (path in the original, path in the copy).
+    pub(crate) fn known(new_name: &str, map: impl IntoIterator<Item = (String, String)>) -> Sorted {
+        Sorted {
+            new_name: new_name.into(),
+            map: map.into_iter().map(|(a, b)| (path_key(&a), b)).collect(),
+        }
+    }
+
     /// Where a file or folder goes in the copy.
     pub fn place(&self, path: &str) -> String {
         let get = |p: &str| self.map.get(&path_key(p));

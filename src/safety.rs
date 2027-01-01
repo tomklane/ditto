@@ -205,6 +205,17 @@ impl<'a> Judge<'a> {
         if two {
             return Ok(Ok(good));
         }
+        const LATER: &str = " is waiting to be verified";
+        if good.is_empty() && !why.is_empty() && why.iter().all(|(_, w)| w.ends_with(LATER)) {
+            let on: Vec<&str> = why
+                .iter()
+                .filter_map(|(d, _)| Some(self.drives.get(d)?.name.as_str()))
+                .collect();
+            return Ok(Err(format!(
+                "Copied to {}, but waiting to be verified",
+                on.join(" and ")
+            )));
+        }
         let mut names: Vec<&str> = good.iter().map(|c| c.drive_name.as_str()).collect();
         names.dedup();
         let mut t = match names.len() {
