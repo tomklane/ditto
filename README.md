@@ -81,7 +81,17 @@ Deleting can't be undone. DITTO never deletes anything by itself.
 
 ![The Reorganize page](docs/reorganize.png)
 
-Shows what a project looks like now and what it will look like. Drag things to another folder, click a folder's name to change it, or add a folder. File names never change, and you can undo it.
+DITTO makes one plan for all your backup drives from the index, so nothing has to be plugged in to look it over. Index every drive first. Then work through them in any order; each drive shows its next step.
+
+- **Folders** shows where everything would go. Projects get names such as `2017-02_client_project` at the top of the drive, so they sort by date, and their folders become the standard ones. Personal things go in `_personal`. Resolve archives (`.dra`) move whole, into their project. Click a folder to change its name, date, client or what it is, or leave a whole set alone.
+- **Duplicates** compares every drive with every other one, working drives included, however deep a folder is and whatever it's called. You choose what can go.
+- **Drives** is where you carry it out. Tidying renames and moves folders on that drive, which takes minutes, and never changes a file's name or what's in it. Do the other drive of the set after it. **Put back** undoes it.
+
+A duplicate can only be deleted when it was read in full and two backup drives each keep another copy that's exactly the same. DITTO reads just the files it needs for that. What's only on two working drives is never offered for deleting; back it up first. The two drives of a set have to hold the same files before DITTO moves anything on them.
+
+On the Backup page, DITTO says so when a folder is on your backup drives already, and can copy only what isn't.
+
+**Sort one folder** shows what a folder looks like now and what it will look like. Drag things to another folder, click a folder's name to change it, or add a folder. File names never change, and you can undo it.
 
 - **One folder** on a working drive, such as a messy download, is sorted where it is. It doesn't need a backup first.
 - **A project on your backup drives** needs two verified copies first. One drive is done and read again in full before the other one starts.

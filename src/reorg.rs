@@ -428,6 +428,17 @@ fn by_name(name: &str) -> Option<&'static str> {
         .map(|(f, _)| *f)
 }
 
+/// Which standard folder something in a project belongs in, by its name alone.
+pub(crate) fn belongs(name: &str, is_dir: bool) -> Option<&'static str> {
+    if is_dir {
+        return by_name(name).or(is_stringout(name).then_some(STRINGOUTS));
+    }
+    match by_type(name) {
+        None | Some("01_cam_orig") if is_stringout(name) && is_movie(name) => Some(STRINGOUTS),
+        t => t,
+    }
+}
+
 fn by_type(name: &str) -> Option<&'static str> {
     let ext = name.rsplit_once('.')?.1.to_lowercase();
     TYPES
@@ -958,7 +969,7 @@ pub struct Moved {
     pub cut_short: bool,
 }
 
-fn drive_of(cat: &Catalog, drive: i64) -> Result<crate::catalog::Drive> {
+pub(crate) fn drive_of(cat: &Catalog, drive: i64) -> Result<crate::catalog::Drive> {
     cat.drives()?
         .into_iter()
         .find(|d| d.id == drive)
@@ -966,11 +977,14 @@ fn drive_of(cat: &Catalog, drive: i64) -> Result<crate::catalog::Drive> {
 }
 
 /// A backup drive has to carry its label, so A and B can't be mixed up.
-fn right_disk(d: &crate::catalog::Drive, vol: &Volume) -> Result<()> {
+pub(crate) fn right_disk(d: &crate::catalog::Drive, vol: &Volume) -> Result<()> {
     let label = disk::read_label(&vol.mount).map(|l| l.id);
     if (d.role == Role::Backup || label.is_some())
         && (d.label_id.is_empty() || label.as_ref() != Some(&d.label_id))
     {
+        if d.label_id.is_empty() {
+            bail!("{} has no DITTO label yet. Update its index first", d.name);
+        }
         bail!("The disk plugged in isn't labelled {}", d.name);
     }
     Ok(())

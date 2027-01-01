@@ -113,6 +113,8 @@ pub(super) enum Do {
     /// Open the window for the online index.
     Online,
     CheckHealth(Volume),
+    /// Read these files on a drive.
+    CheckSome(i64, Vec<String>),
     /// Keep this project off it, or show it again.
     HideOnline(String),
     /// Compare the two drives by name, size and date.
@@ -317,12 +319,14 @@ impl App {
                     if p.is_dir() && ditto::mhl::has_any(&p) {
                         self.work.mhl.entry(p.clone()).or_default();
                     }
+                    self.look_up_source(&p);
                     self.work.sources.push(p);
                 }
             }
             Do::RemoveSource(i) => {
                 let p = self.work.sources.remove(i);
                 self.work.sorted.remove(&p);
+                self.archive.already.remove(&p);
                 self.work.report = None;
             }
             Do::ChooseSource => {
@@ -479,6 +483,16 @@ impl App {
             }
             Do::Online => self.open_online(),
             Do::CheckHealth(v) => self.check_health(v),
+            Do::CheckSome(d, paths) => {
+                let Some((_, v)) = self.plugged().into_iter().find(|(x, _)| *x == d) else {
+                    self.say(format!("Plug in {} first", self.drive_name(d)));
+                    return;
+                };
+                let (db, name) = (self.cat.path().to_owned(), self.drive_name(d));
+                self.begin(Kind::Check, name, vec![v.mount.clone()], vec![], move |w| {
+                    ditto::jobs::run_some(&db, d, &v, &paths, &w.progress, &w.total, &w.cancel)
+                });
+            }
             Do::HideOnline(n) => self.hide_online(&n),
             Do::Eject(v) => {
                 if self.busy(&v.mount) {
@@ -918,6 +932,14 @@ impl App {
             return self.online_done(o);
         }
         Some(match o {
+            Outcome::Tidied(n, back) => (
+                format!(
+                    "{name}: {} {}",
+                    plural(*n, "move", "moves"),
+                    if *back { "put back" } else { "made" }
+                ),
+                GOOD,
+            ),
             Outcome::Ejected => (format!("{name} can be unplugged now"), GOOD),
             Outcome::BackedUp(r) => {
                 let good = r.drives.iter().filter(|d| r.complete(d)).count();
@@ -1202,8 +1224,30 @@ impl App {
         if sources.len() > 1 {
             name += &format!(" and {} more", sources.len() - 1);
         }
+        // Folders that are mostly backed up already: only what isn't.
+        let mut placed = Vec::new();
+        let sources = sources
+            .into_iter()
+            .filter(|p| {
+                let Some(a) = self
+                    .archive
+                    .already
+                    .get(p)
+                    .filter(|s| s.only_rest)
+                    .and_then(|s| s.get())
+                else {
+                    return true;
+                };
+                let s = sorted.remove(p);
+                placed.extend(a.rest.into_iter().map(|(f, to)| {
+                    let to = s.as_ref().map_or(to.clone(), |s| s.place(&to));
+                    (f, to)
+                }));
+                false
+            })
+            .collect();
         let to = self.slot_drives().into_iter().map(|(d, _)| d.id).collect();
-        self.start_backup(name, sources, vec![], sorted, to);
+        self.start_backup(name, sources, placed, sorted, to);
     }
 
     fn start_backup(

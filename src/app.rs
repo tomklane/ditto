@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod archive;
 mod format;
 mod health;
 mod online;
@@ -170,6 +171,7 @@ pub struct App {
     open_sets: std::collections::HashSet<String>,
     online: online::Page,
     health: health::Watch,
+    archive: archive::Archive,
     quitting: bool,
 }
 
@@ -239,6 +241,7 @@ impl App {
             open_sets: Default::default(),
             online: online::Page::load(),
             health: Default::default(),
+            archive: Default::default(),
             quitting: false,
         };
         app.reload();
@@ -600,6 +603,8 @@ impl App {
         if done.iter().any(|d| d.0 != Kind::Online) {
             self.reload();
             self.online.changed();
+            self.archive.stale();
+            self.look_up_again();
         }
         for (kind, drive, name, o) in done {
             if let Some((t, c)) = self.finished(kind, &name, &o) {
@@ -769,6 +774,7 @@ impl App {
                         Ok((p, s)) => {
                             self.projects = Some(p);
                             self.index.standing = s;
+                            self.index.loose = self.cat.loose().unwrap_or_default();
                             self.fresh = true;
                             self.index.stale();
                         }

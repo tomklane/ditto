@@ -14,7 +14,7 @@ pub type Hash = [u8; 16];
 /// In place of the time of a check: this copy was written but never read back. Its fingerprint
 /// is the original's, so it says what the copy should be, not what it is.
 pub const UNREAD: i64 = -1;
-const SCHEMA: i32 = 4;
+const SCHEMA: i32 = 5;
 /// Files smaller than this aren't listed as duplicates.
 pub const MIN_DUPLICATE: u64 = 1_000_000;
 
@@ -226,6 +226,13 @@ pub struct Todo {
     pub checked: i64,
 }
 
+/// What a person decided about folders in the plan for the archive.
+const UPGRADE_5: &str = "
+    CREATE TABLE choices(
+        place TEXT NOT NULL, path TEXT NOT NULL, what TEXT NOT NULL, value TEXT NOT NULL,
+        PRIMARY KEY(place, path, what)) WITHOUT ROWID;
+    PRAGMA user_version = 5;";
+
 /// Projects in Resolve's libraries, and the folder each one belongs to.
 const UPGRADE_4: &str = "
     CREATE TABLE resolve_projects(
@@ -365,7 +372,12 @@ impl Catalog {
             // Another window may be doing the same upgrade; the lock makes one of them wait.
             cat.db.execute_batch("BEGIN IMMEDIATE")?;
             let v: i32 = cat.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            let steps = [(2, UPGRADE_2), (3, UPGRADE_3), (4, UPGRADE_4)];
+            let steps = [
+                (2, UPGRADE_2),
+                (3, UPGRADE_3),
+                (4, UPGRADE_4),
+                (5, UPGRADE_5),
+            ];
             let r = steps
                 .iter()
                 .filter(|(n, _)| v < *n)
@@ -768,6 +780,11 @@ impl Catalog {
             .query_map([drive], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(v)
+    }
+
+    /// Everything on a drive with exactly this name.
+    pub fn entries_named(&self, drive: i64, name: &str) -> Result<Vec<Entry>> {
+        self.entries_where("e.drive=?1 AND e.name=?2", params![drive, name])
     }
 
     /// Has this drive shown anything that means its copies can't be relied on? A file that
@@ -1190,6 +1207,20 @@ impl Catalog {
     }
 
     // ----- projects and duplicates ----------------------------------------------------------
+
+    /// Files at the top of a drive, in no folder: (drive, its name, files, bytes).
+    pub fn loose(&self) -> Result<Vec<(i64, String, u64, u64)>> {
+        let mut out = Vec::new();
+        for d in self.drives()?.into_iter().filter(Drive::is_scanned) {
+            let v = self.children(d.id, None)?;
+            let v = v.iter().filter(|e| matches!(e.kind, FILE | SEQUENCE));
+            let (n, s) = v.fold((0, 0), |a, e| (a.0 + e.files, a.1 + e.size));
+            if n > 0 {
+                out.push((d.id, d.name, n, s));
+            }
+        }
+        Ok(out)
+    }
 
     /// Top-level folders on every drive, grouped by name.
     pub fn projects(&self) -> Result<Vec<Project>> {

@@ -3,6 +3,7 @@
 //! Indexing and searching only ever read. Copying, deleting and reorganizing live in their own
 //! modules, and each one refuses to run unless its safety rules hold.
 
+pub mod arrange;
 pub mod backup;
 pub mod catalog;
 pub mod delete;

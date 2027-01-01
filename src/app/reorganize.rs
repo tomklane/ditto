@@ -21,7 +21,7 @@ enum Act {
 impl App {
     pub(super) fn reorganize_page(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
         if self.work.reorg.is_none() {
-            self.choose_page(ui, todo);
+            self.archive_page(ui, todo);
             return;
         }
         let busy = self.changing();
@@ -123,12 +123,7 @@ impl App {
     }
 
     /// Nothing chosen yet.
-    fn choose_page(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
-        title(
-            ui,
-            "Reorganize",
-            "See a project in the standard folders before anything moves",
-        );
+    pub(super) fn choose_page(&mut self, ui: &mut Ui, todo: &mut Vec<Todo>) {
         let looking = self.running(Kind::Look);
         let busy = self.changing() || looking;
         egui::ScrollArea::vertical()

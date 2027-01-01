@@ -52,6 +52,8 @@ pub(super) struct Index {
     made: Option<(String, Option<Status>, usize)>,
     open: HashSet<i64>,
     pub filter: Option<Status>,
+    /// Files at the top of a drive, in no folder: (drive, its name, files, bytes).
+    pub loose: Vec<(i64, String, u64, u64)>,
     /// Only what's on the drives of this backup set.
     pub only: Option<(String, Vec<i64>)>,
     picked: HashSet<i64>,
@@ -353,6 +355,7 @@ impl App {
             ui.label(strong("What to back up").size(17.0));
             ui.add_space(4.0);
             self.source_rows(ui, todo);
+            self.already_rows(ui);
             let h = if self.work.sources.is_empty() {
                 170.0
             } else {
@@ -1195,6 +1198,7 @@ impl App {
                 todo.push(Todo::Work(Do::Online));
             }
         });
+        self.loose_files(ui, todo);
         ui.add_space(8.0);
         self.index_lines();
         if self.index.lines.is_empty() {
@@ -1258,6 +1262,44 @@ impl App {
             )
             .show(ui, |ui| self.copies_panel(ui));
         self.index_table(ui, todo);
+    }
+
+    /// The list is made of folders, so it says where there are files outside of them.
+    fn loose_files(&self, ui: &mut Ui, todo: &mut Vec<Todo>) {
+        if self.index.filter.is_some() || !self.query.trim().is_empty() {
+            return;
+        }
+        let only = self.index.only.as_ref().map(|o| &o.1);
+        // Every drive of a set holds the same, so one of them will do.
+        let mut sets: Vec<String> = Vec::new();
+        let v: Vec<_> = self
+            .index
+            .loose
+            .iter()
+            .filter(|l| only.is_none_or(|o| o.contains(&l.0)))
+            .filter(|l| {
+                let Some((key, ..)) = util::set_of(&l.1) else {
+                    return true;
+                };
+                let new = !sets.contains(&key);
+                sets.push(key);
+                new
+            })
+            .collect();
+        if v.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Files in no folder:").color(DIM));
+            for (d, name, n, s) in v {
+                let t = format!("{} on {name}, {}", count(*n), size(*s));
+                if ui.link(t).clicked() {
+                    todo.push(Todo::Open(*d, None, None));
+                }
+                ui.add_space(8.0);
+            }
+        });
     }
 
     fn actions(&self, ui: &mut Ui, n: usize, todo: &mut Vec<Todo>) {

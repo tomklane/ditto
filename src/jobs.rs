@@ -51,6 +51,8 @@ pub enum Kind {
     Online,
     /// Checking a drive itself.
     Health,
+    /// Moving folders on a whole drive, or back.
+    Tidy,
 }
 
 impl Kind {
@@ -68,6 +70,7 @@ impl Kind {
                 | Kind::Reorganize
                 | Kind::Undo
                 | Kind::Format
+                | Kind::Tidy
         )
     }
 
@@ -95,6 +98,7 @@ impl Kind {
             Kind::Eject => "Ejecting",
             Kind::Online => "Updating",
             Kind::Health => "Checking the health of",
+            Kind::Tidy => "Tidying",
         }
     }
 }
@@ -144,6 +148,8 @@ pub enum Outcome {
     Formatted(i64, Volume),
     Ejected,
     Health(Box<crate::health::Health>),
+    /// (moves, put back)
+    Tidied(u64, bool),
     Online(Box<crate::online::Ended>),
     Stopped,
     Failed(String),
@@ -336,6 +342,25 @@ pub fn run_verify(
     }
     let todo = cat.unread(drive)?;
     drop(cat);
+    read_all(catalog, drive, vol, todo, "check", progress, total, cancel)
+}
+
+/// Reads only these files, by their paths on the drive.
+pub fn run_some(
+    catalog: &Path,
+    drive: i64,
+    vol: &Volume,
+    paths: &[String],
+    progress: &Progress,
+    total: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
+    let want: std::collections::HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let todo: Vec<Todo> = Catalog::open(catalog)?
+        .not_checked_since(drive, i64::MAX)?
+        .into_iter()
+        .filter(|t| want.contains(join(&t.folder, &t.name).as_str()))
+        .collect();
     read_all(catalog, drive, vol, todo, "check", progress, total, cancel)
 }
 

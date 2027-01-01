@@ -318,7 +318,7 @@ pub fn review(
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> Result<Vec<Verdict>> {
-    look(catalog, items, mounted, false, progress, cancel)
+    look(catalog, items, mounted, false, None, progress, cancel)
 }
 
 /// The same, for clearing a working drive while the backups may be on a shelf. It goes by what
@@ -330,7 +330,59 @@ pub fn archived(
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> Result<Vec<Verdict>> {
-    look(catalog, items, mounted, true, progress, cancel)
+    look(catalog, items, mounted, true, None, progress, cancel)
+}
+
+/// Deletes duplicates from backup or working drives. `going` is everything that was chosen to
+/// go, on every drive: none of it counts as a copy. Nothing inside a Resolve archive ever goes.
+pub(crate) fn spares(
+    catalog: &Path,
+    items: &[PathBuf],
+    going: Vec<(i64, String)>,
+    mounted: &[(i64, Volume)],
+    progress: &Progress,
+    cancel: &AtomicBool,
+) -> Result<Cleared> {
+    let _awake = Awake::new();
+    let verdicts = look(catalog, items, mounted, true, Some(going), progress, cancel)?;
+    let mut cat = Catalog::open(catalog)?;
+    let mut out = Cleared::default();
+    let mut drives: HashSet<i64> = HashSet::new();
+    let mut done = Ok(());
+    for v in &verdicts {
+        out.kept.extend(v.locked.iter().map(|(p, w)| {
+            let p = if p.is_empty() {
+                v.rel.clone()
+            } else {
+                join(&v.rel, p)
+            };
+            (p, w.clone())
+        }));
+        if v.locked.iter().any(|(p, _)| p.is_empty()) {
+            continue;
+        }
+        drives.insert(v.drive);
+        // The drive is listed once, at the end.
+        done = take(
+            catalog,
+            &mut cat,
+            v,
+            &[],
+            "Deleted a duplicate",
+            progress,
+            cancel,
+            &mut out,
+        );
+        if done.is_err() {
+            break;
+        }
+    }
+    // Stopped or not, the index says what's there now.
+    for (d, vol) in mounted.iter().filter(|(d, _)| drives.contains(d)) {
+        crate::backup::rescan(&mut cat, *d, vol)?;
+    }
+    done?;
+    Ok(out)
 }
 
 fn look(
@@ -338,6 +390,7 @@ fn look(
     items: &[PathBuf],
     mounted: &[(i64, Volume)],
     by_record: bool,
+    spare: Option<Vec<(i64, String)>>,
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> Result<Vec<Verdict>> {
@@ -363,7 +416,9 @@ fn look(
             },
         );
     }
-    let going: Vec<(i64, String)> = places.iter().filter(|(d, _)| *d > 0).cloned().collect();
+    let mut going: Vec<(i64, String)> = places.iter().filter(|(d, _)| *d > 0).cloned().collect();
+    let duplicates = spare.is_some();
+    going.extend(spare.unwrap_or_default());
     let mut buf = Buf::new(4 << 20);
     let mut out = Vec::new();
     for (item, (drive, rel)) in items.iter().zip(&places) {
@@ -386,7 +441,19 @@ fn look(
             out.push(v);
             continue;
         }
-        if by_record {
+        if duplicates {
+            let inside = rel
+                .split('/')
+                .any(|p| p.to_lowercase().ends_with(crate::arrange::ARCHIVE));
+            if inside || *drive <= 0 {
+                v.locked.push((
+                    String::new(),
+                    "This is part of a Resolve archive, which has to stay whole".into(),
+                ));
+                out.push(v);
+                continue;
+            }
+        } else if by_record {
             if let Some(why) = not_working(&cat, *drive)? {
                 v.locked.push((String::new(), why));
                 out.push(v);
@@ -469,6 +536,13 @@ fn look(
         }
         let mut kept: HashSet<String> = HashSet::new();
         for (n, p, h) in nodes {
+            if duplicates && crate::arrange::in_archive(&p) {
+                v.locked.push((
+                    p,
+                    "Part of a Resolve archive, which has to stay whole".into(),
+                ));
+                continue;
+            }
             match judge.copies(n.kind, n.size, &h)? {
                 Err(why) => v.locked.push((p, why)),
                 Ok(copies) => {
