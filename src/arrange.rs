@@ -140,6 +140,19 @@ pub struct Place {
 fn places(cat: &Catalog) -> Result<Vec<Place>> {
     let all = cat.drives()?.into_iter().filter(Drive::is_scanned);
     let (backup, work): (Vec<Drive>, Vec<Drive>) = all.partition(|d| d.role == Role::Backup);
+    // A folder that was added by itself, on a drive that's in the index too, is there only once.
+    let mut twice: HashSet<i64> = HashSet::new();
+    for d in backup.iter().chain(&work) {
+        for o in backup.iter().chain(&work).filter(|o| o.id != d.id) {
+            if same_folder(cat, d, o)? {
+                twice.insert(d.id);
+            }
+        }
+    }
+    let (backup, work) = (
+        backup.into_iter().filter(|d| !twice.contains(&d.id)),
+        work.into_iter().filter(|d| !twice.contains(&d.id)),
+    );
     let mut out = Vec::new();
     let mut add = |name: String, drives: Vec<Drive>, backup| {
         let key = util::set_of(&drives[0].name)
@@ -158,7 +171,7 @@ fn places(cat: &Catalog) -> Result<Vec<Place>> {
             lead,
         });
     };
-    for (set, v) in util::sets(backup.into_iter().map(|d| (d.name.clone(), d)).collect()) {
+    for (set, v) in util::sets(backup.map(|d| (d.name.clone(), d)).collect()) {
         let v: Vec<Drive> = v.into_iter().map(|x| x.1).collect();
         add(set.unwrap_or_else(|| v[0].name.clone()), v, true);
     }
@@ -166,6 +179,50 @@ fn places(cat: &Catalog) -> Result<Vec<Place>> {
         add(d.name.clone(), vec![d], false);
     }
     Ok(out)
+}
+
+/// Is `d`, a folder that was added by itself, just a part of the drive `o`? Goes by where it is,
+/// and by what's directly in it, with the dates that folders don't keep when they're copied.
+pub fn same_folder(cat: &Catalog, d: &Drive, o: &Drive) -> Result<bool> {
+    let Some(at) = d.ids.iter().find_map(|i| i.strip_prefix("folder:")) else {
+        return Ok(false);
+    };
+    if o.ids.iter().any(|i| i.starts_with("folder:")) || !o.is_scanned() {
+        return Ok(false);
+    }
+    let at = at.replace('\\', "/");
+    let mut parts: Vec<&str> = at.split('/').filter(|p| !p.is_empty()).collect();
+    // "D:/Work" is Work on that drive, and "/Volumes/Name/Work" is too.
+    if at.starts_with("/Volumes/") {
+        parts.drain(..parts.len().min(2));
+    } else if parts.first().is_some_and(|p| p.ends_with(':')) {
+        parts.remove(0);
+    }
+    if parts.is_empty() {
+        return Ok(false);
+    }
+    let mut up = None;
+    for p in &parts {
+        let next = cat
+            .children(o.id, up)?
+            .into_iter()
+            .find(|e| e.kind == DIR && low(&e.name) == low(p));
+        match next {
+            Some(e) => up = Some(e.id),
+            None => return Ok(false),
+        }
+    }
+    let there: HashSet<(String, i64)> = cat
+        .children(o.id, up)?
+        .into_iter()
+        .map(|e| (low(&e.name), e.mtime))
+        .collect();
+    let here = cat.children(d.id, None)?;
+    let same = here
+        .iter()
+        .filter(|e| there.contains(&(low(&e.name), e.mtime)))
+        .count();
+    Ok(same > 0 && same * 10 >= here.len() * 6)
 }
 
 // ----- what a folder is -------------------------------------------------------------------------
@@ -759,12 +816,22 @@ pub fn trail(moves: &[Move], path: &str) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Why {
-    /// On a working drive, and a backup set has it too.
+    /// On a working drive, and two good backup copies exist. That's how it should be, and it can
+    /// go when the space is needed.
     Archived,
-    /// On two backup sets, or twice on one.
+    /// On a backup drive, and two good backup copies exist without it. A real duplicate.
     Backups,
+    /// Somewhere else too, but without this one there wouldn't be two good backup copies.
+    Needed,
     /// Twice on working drives, and on no backup set. These may be all the copies there are.
     Working,
+}
+
+impl Why {
+    /// Can it ever go?
+    pub fn extra(self) -> bool {
+        matches!(self, Why::Archived | Why::Backups)
+    }
 }
 
 /// A folder, or some files in one, that is somewhere else too.
@@ -867,12 +934,50 @@ pub fn plan(cat: &Catalog) -> Result<Plan> {
             }
         }
     }
-    duplicates(&places, &trees, &recs, &ch, &mut out);
+    let good = good(cat, &places)?;
+    duplicates(&places, &trees, &recs, &ch, &good, &mut out);
     out.places = places;
     Ok(out)
 }
 
-fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out: &mut Plan) {
+/// The backup drives of a place that aren't in trouble, and what's on them when they don't all
+/// have the same.
+type Good = Vec<(i64, Option<HashSet<(String, u64)>>)>;
+
+fn good(cat: &Catalog, places: &[Place]) -> Result<Vec<Good>> {
+    places
+        .iter()
+        .map(|p| {
+            let mut v = Vec::new();
+            let same = |d: &Drive| (d.files, d.size) == (p.files, p.size);
+            for d in p.drives.iter().filter(|_| p.backup) {
+                if !cat.is_sick(d.id)? {
+                    let list = match same(d) {
+                        true => None,
+                        // By name, because one drive may be tidied and the other not yet.
+                        false => Some(
+                            listing(cat, d.id)?
+                                .into_iter()
+                                .map(|(p, s)| (p.rsplit('/').next().unwrap_or(&p).to_string(), s))
+                                .collect(),
+                        ),
+                    };
+                    v.push((d.id, list));
+                }
+            }
+            Ok(v)
+        })
+        .collect()
+}
+
+fn duplicates(
+    places: &[Place],
+    trees: &[Tree],
+    recs: &[Rec],
+    ch: &Choices,
+    good: &[Good],
+    out: &mut Plan,
+) {
     let e = |r: &Rec| &trees[r.place].entries[r.i];
     let path = |r: &Rec| trees[r.place].paths[r.i].as_str();
     // Which files are the same: the same hash, or the same name and size as long as no hash
@@ -921,12 +1026,24 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
         false
     };
     let things = &out.things;
+    // The good backup drives that have it.
+    let on = |r: &Rec| -> Vec<i64> {
+        good[r.place]
+            .iter()
+            .filter(|(_, list)| {
+                list.as_ref()
+                    .is_none_or(|l| l.contains(&(low(&e(r).name), e(r).size)))
+            })
+            .map(|(d, _)| *d)
+            .collect()
+    };
     let score = |r: &Rec| {
         let t = r.thing.map(|t| &things[t]);
         let p = path(r);
         (
             (
                 better(r),
+                on(r).len().min(2),
                 in_archive(p),
                 places[r.place].backup,
                 t.map_or(0, |t| t.size),
@@ -942,10 +1059,23 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
         )
     };
     // The one to keep, for every file that can go.
-    let mut keeper: HashMap<u32, u32> = HashMap::new();
-    for v in groups.values().filter(|v| v.len() > 1) {
-        let best = *v.iter().max_by_key(|n| score(&recs[**n as usize])).unwrap();
-        for n in v.iter().filter(|n| **n != best) {
+    let mut keeper: HashMap<u32, (u32, Why)> = HashMap::new();
+    for v in groups.values_mut().filter(|v| v.len() > 1) {
+        v.sort_by_cached_key(|n| std::cmp::Reverse(score(&recs[*n as usize])));
+        let best = v[0];
+        // Good backup copies among the ones before, which stay.
+        let mut kept: HashSet<i64> = on(&recs[best as usize]).into_iter().collect();
+        for n in &v[1..] {
+            let here = on(&recs[*n as usize]);
+            let why = match places[recs[*n as usize].place].backup {
+                true if kept.len() >= 2 => Why::Backups,
+                false if kept.len() >= 2 => Why::Archived,
+                false if kept.is_empty() => Why::Working,
+                _ => Why::Needed,
+            };
+            if !why.extra() {
+                kept.extend(here);
+            }
             let (r, k) = (&recs[*n as usize], &recs[best as usize]);
             if in_archive(path(r)) {
                 out.inside_archives += e(r).size;
@@ -960,23 +1090,28 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
                 out.inside_projects += e(r).size;
                 continue;
             }
-            keeper.insert(*n, best);
+            keeper.insert(*n, (best, why));
         }
     }
 
     // Put together in folders, as high up as nearly everything in them can go.
-    let why = |r: &Rec, k: &Rec| match (places[r.place].backup, places[k.place].backup) {
-        (false, true) => Why::Archived,
-        (true, _) => Why::Backups,
-        (false, false) => Why::Working,
-    };
-    for (pi, t) in trees.iter().enumerate() {
+    // What can go is never put together with what has to stay.
+    for ((pi, t), kind) in trees
+        .iter()
+        .enumerate()
+        .flat_map(|x| [Why::Archived, Why::Backups, Why::Needed, Why::Working].map(|w| (x, w)))
+    {
         // Per folder: bytes that can go.
         let mut gone: HashMap<usize, u64> = HashMap::new();
         let mut mine: HashMap<usize, Vec<u32>> = HashMap::new();
-        for n in keeper.keys().filter(|n| recs[**n as usize].place == pi) {
-            let i = recs[*n as usize].i;
-            mine.insert(i, vec![*n]);
+        for (n, (_, w)) in &keeper {
+            let r = &recs[*n as usize];
+            if r.place == pi && *w == kind {
+                mine.insert(r.i, vec![*n]);
+            }
+        }
+        if mine.is_empty() {
+            continue;
         }
         let parent: HashMap<usize, usize> = t
             .kids
@@ -995,7 +1130,7 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
         let mut loose: HashMap<Option<usize>, Vec<u32>> = HashMap::new();
         let mut add = |top: Option<usize>, whole: bool, files: Vec<u32>| {
             let mut s = Spare {
-                why: Why::Working,
+                why: kind,
                 place: pi,
                 folder: top.map_or(String::new(), |i| t.paths[i].clone()),
                 whole,
@@ -1010,9 +1145,9 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
             };
             let n = out.spares.len();
             let mut with: HashMap<(usize, Option<usize>), (Vec<&str>, u64)> = HashMap::new();
-            let mut kinds: HashMap<Why, u64> = HashMap::new();
+
             for f in &files {
-                let (r, k) = (&recs[*f as usize], &recs[keeper[f] as usize]);
+                let (r, k) = (&recs[*f as usize], &recs[keeper[f].0 as usize]);
                 let (a, b) = (e(r), e(k));
                 s.count += a.files;
                 s.size += a.size;
@@ -1022,7 +1157,7 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
                 if (a.hash.is_some() && a.hash == b.hash) || same_time(a.mtime, b.mtime) {
                     s.dated += a.size;
                 }
-                *kinds.entry(why(r, k)).or_default() += a.size;
+
                 out.pairs.push(Pair {
                     spare: n,
                     path: path(r).into(),
@@ -1037,12 +1172,7 @@ fn duplicates(places: &[Place], trees: &[Tree], recs: &[Rec], ch: &Choices, out:
                     s.files.push(path(r).to_string());
                 }
             }
-            // If any of it has no backup, all of it is treated that way.
-            s.why = if kinds.contains_key(&Why::Working) {
-                Why::Working
-            } else {
-                *kinds.iter().max_by_key(|k| k.1).unwrap().0
-            };
+
             s.with = with
                 .into_iter()
                 .map(|((p, _), (v, n))| (p, common(&v), n))
@@ -1280,7 +1410,7 @@ pub fn left(cat: &Catalog, plan: &Plan) -> Result<Vec<Left>> {
         .iter()
         .filter(|p| {
             let s = &plan.spares[p.spare];
-            s.choice == "go" && s.why != Why::Working
+            s.choice == "go" && s.why.extra()
         })
         .collect();
     let mut want: HashMap<i64, HashSet<String>> = HashMap::new();
@@ -1728,7 +1858,7 @@ pub fn clear(
 ) -> Result<crate::delete::Cleared> {
     let cat = Catalog::open(catalog)?;
     let plan = plan(&cat)?;
-    let chosen = |s: &Spare| s.choice == "go" && s.why != Why::Working;
+    let chosen = |s: &Spare| s.choice == "go" && s.why.extra();
     let (_, vol) = mounted
         .iter()
         .find(|(d, _)| *d == drive)

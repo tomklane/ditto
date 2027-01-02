@@ -200,6 +200,80 @@ fn duplicates_are_found_at_any_depth_on_any_drive() {
 }
 
 #[test]
+fn a_copy_and_its_backup_are_no_duplicates() {
+    let t = messy();
+    let all = |p: &Plan, w: Why| -> Vec<String> {
+        let v = p.spares.iter().filter(|s| s.why == w);
+        let mut v: Vec<String> = v
+            .map(|s| format!("{}: {}", p.places[s.place].name, s.folder))
+            .collect();
+        v.sort();
+        v
+    };
+    let p = plan(&t);
+    assert!(all(&p, Why::Needed).is_empty(), "{:#?}", p.spares);
+    assert!(all(&p, Why::Backups).contains(&"BACKUP_05: Lemon (old)".into()));
+    // One drive of the set that would keep them is failing. Now both are needed.
+    let bad = [(String::new(), FAILING.to_string())];
+    t.cat()
+        .set_problems(t.id("Backup3 B"), HEALTH, &bad)
+        .unwrap();
+    let p = plan(&t);
+    // The good set is the one to keep, and the other has just one good drive left.
+    let s = spare(&p, "archive/lemon_20170216/Footage");
+    assert_eq!(
+        (s.why, p.places[s.with[0].0].name.as_str()),
+        (Why::Backups, "BACKUP_05")
+    );
+    // What's on the working drive has only one good backup.
+    assert_eq!(spare(&p, "MAIN/old").why, Why::Needed);
+    // Both sets with a bad drive: neither can go.
+    t.cat()
+        .set_problems(t.id("BACKUP_05A"), HEALTH, &bad)
+        .unwrap();
+    let p = plan(&t);
+    assert!(all(&p, Why::Archived).is_empty(), "{:#?}", p.spares);
+    assert!(
+        !p.spares
+            .iter()
+            .any(|s| s.why == Why::Backups && s.folder.to_lowercase().contains("lemon")),
+        "{:#?}",
+        p.spares
+    );
+}
+
+#[test]
+fn a_folder_on_a_drive_that_is_indexed_too_is_not_a_copy() {
+    let t = messy();
+    let cat = t.cat();
+    let root = t.drive("work").join("MAIN");
+    let add = |ids: &str, root: &Path| {
+        let mut v = ditto::volumes::folder(root);
+        v.id = ids.into();
+        let id = cat.ensure_drive("only MAIN").unwrap();
+        let s = ditto::scan::scan(root, &Default::default(), &no()).unwrap();
+        t.cat().save_scan(id, &v, &s).unwrap();
+        cat.set_role(id, Role::Work).unwrap();
+    };
+    let names = |p: &Plan| -> Vec<String> { p.places.iter().map(|p| p.name.clone()).collect() };
+    let before = plan(&t).spares.len();
+    add("folder:D:\\MAIN", &root);
+    let p = plan(&t);
+    assert!(!names(&p).contains(&"only MAIN".into()), "{:?}", names(&p));
+    assert_eq!(p.spares.len(), before);
+    // A real copy somewhere else, though, is one.
+    let other = t.dir.path().join("elsewhere");
+    put(&other, "new/one.mov", &big(20, 500_000));
+    let mut v = ditto::volumes::folder(&other);
+    v.id = "folder:E:\\\\elsewhere".into();
+    let id = cat.ensure_drive("elsewhere").unwrap();
+    let s = ditto::scan::scan(&other, &Default::default(), &no()).unwrap();
+    t.cat().save_scan(id, &v, &s).unwrap();
+    cat.set_role(id, Role::Work).unwrap();
+    assert!(names(&plan(&t)).contains(&"elsewhere".into()));
+}
+
+#[test]
 fn what_a_person_decides_wins() {
     let t = messy();
     let cat = t.cat();
@@ -548,6 +622,7 @@ fn show_a_plan() {
     for w in [
         arrange::Why::Archived,
         arrange::Why::Backups,
+        arrange::Why::Needed,
         arrange::Why::Working,
     ] {
         let v: Vec<_> = p.spares.iter().filter(|s| s.why == w).collect();

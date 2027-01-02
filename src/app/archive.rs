@@ -4,6 +4,7 @@ use super::work::{card, strong, title, Do};
 use super::*;
 use ditto::arrange::{self, Already, Kind as Is, Left, Plan, Spare, Thing, Why};
 use ditto::jobs::Work;
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Tab {
@@ -27,6 +28,10 @@ pub(super) struct Archive {
     pub tab: Tab,
     find: String,
     small: bool,
+    /// All of a long list, not just the start.
+    every: bool,
+    /// The groups of things that aren't duplicates, and that somebody opened.
+    shown: HashSet<Why>,
     by_client: bool,
     /// Sets that show their folders.
     open: std::collections::HashSet<String>,
@@ -287,12 +292,11 @@ impl App {
                 wrap(
                     ui,
                     &format!(
-                        "Possible duplicates: {} on working drives that a backup set has too, and \
-                         {} that's on the backup sets more than once. Another {} is on two \
-                         working drives but on no backup set, so none of that is offered for \
-                         deleting.",
-                        size(sum(Why::Archived)),
+                        "{} on your backup drives are duplicates. {} on your working drives are \
+                         backed up, so they could go if you need the space. {} are in two places \
+                         on working drives, but on no backup drive yet.",
                         size(sum(Why::Backups)),
+                        size(sum(Why::Archived)),
                         size(sum(Why::Working)),
                     ),
                     DIM,
@@ -400,24 +404,48 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let real = plan.spares.iter().any(|s| s.why == Why::Backups && hit(s));
+                if !real {
+                    card(ui, |ui| {
+                        ui.label(strong("No duplicates").size(17.0));
+                        wrap(
+                            ui,
+                            if find.is_empty() {
+                                "Nothing is on your backup drives more often than it has to be."
+                            } else {
+                                "None that match your search."
+                            },
+                            DIM,
+                        );
+                    });
+                }
                 for (why, head, about) in [
                     (
-                        Why::Archived,
-                        "On a working drive, and already on a backup set",
-                        "These can go from the working drive. DITTO reads both backup copies in \
-                         full before it deletes anything.",
+                        Why::Backups,
+                        "Duplicates on your backup drives",
+                        "These are on more than one backup set. The A and B drive of one set are \
+                         a copy and its backup, so they don't count as duplicates. Without these, \
+                         two good backup copies of each file still stay. Resolve archives always \
+                         stay whole.",
                     ),
                     (
-                        Why::Backups,
-                        "On your backup drives more than once",
-                        "DITTO suggests keeping the more complete one. Resolve archives always \
-                         stay, because Resolve needs everything in them.",
+                        Why::Archived,
+                        "Working copies that are backed up",
+                        "Not duplicates: a working copy and its two backups, the way it should \
+                         be. Only let these go when you need the space on a working drive.",
+                    ),
+                    (
+                        Why::Needed,
+                        "Copies you still need",
+                        "These are somewhere else too, but without them there wouldn't be two \
+                         good backup copies. That happens when a set has only one drive in the \
+                         index, when its drives aren't the same, or when one has errors.",
                     ),
                     (
                         Why::Working,
-                        "On two working drives, and on no backup set",
-                        "Don't delete either one yet: these may be the only copies. Back one of \
-                         them up first.",
+                        "Not on any backup drive",
+                        "These are only on working drives, in two places. Don't delete either \
+                         one. Back one of them up first.",
                     ),
                 ] {
                     let all: Vec<&Spare> = plan
@@ -438,7 +466,15 @@ impl App {
                             );
                             let open: Vec<&&Spare> =
                                 big.iter().filter(|s| s.choice.is_empty()).collect();
-                            if why != Why::Working && open.len() > 1 {
+                            if why != Why::Backups {
+                                let on = self.archive.shown.contains(&why) || !find.is_empty();
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let t = if on { "Hide" } else { "Show" };
+                                    if ui.button(t).clicked() && !self.archive.shown.remove(&why) {
+                                        self.archive.shown.insert(why);
+                                    }
+                                });
+                            } else if open.len() > 1 {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
                                         .button(format!("Choose all {}", open.len()))
@@ -457,8 +493,27 @@ impl App {
                             }
                         });
                         wrap(ui, about, DIM);
-                        for s in &big {
+                        let shown = why == Why::Backups
+                            || self.archive.shown.contains(&why)
+                            || !find.is_empty();
+                        if !shown {
+                            return;
+                        }
+                        const FIRST: usize = 25;
+                        let every = self.archive.every || big.len() <= FIRST + 5;
+                        for s in big.iter().take(if every { usize::MAX } else { FIRST }) {
                             self.spare_row(ui, plan, s, todo);
+                        }
+                        if big.len() > FIRST + 5 {
+                            ui.add_space(4.0);
+                            let t = if every {
+                                format!("Show only the biggest {FIRST}")
+                            } else {
+                                format!("Show all {}", count(big.len() as u64))
+                            };
+                            if ui.link(t).clicked() {
+                                self.archive.every = !self.archive.every;
+                            }
                         }
                         if small.is_empty() {
                             return;
@@ -519,6 +574,7 @@ impl App {
                     }
                     return;
                 }
+                let extra = s.why.extra();
                 if s.why == Why::Backups
                     && s.whole
                     && ui
@@ -531,7 +587,8 @@ impl App {
                 {
                     set = Some("swap");
                 }
-                for (v, t) in [("keep", "Keep both"), ("go", "This one can go")] {
+                let can = [("keep", "Keep both"), ("go", "This one can go")];
+                for (v, t) in can.into_iter().filter(|_| extra) {
                     let on = s.choice == v;
                     let b = egui::Button::new(RichText::new(t).color(theme::TEXT))
                         .fill(if on { SELECTED } else { theme::RAISED })
@@ -557,11 +614,14 @@ impl App {
                         .iter()
                         .take(3)
                         .map(|(w, f, _)| {
-                            format!(
-                                "{}: {}",
-                                plan.places[*w].name,
-                                if f.is_empty() { "top" } else { f }
-                            )
+                            let p = &plan.places[*w];
+                            let two = if p.backup && p.drives.len() == 2 {
+                                " A and B"
+                            } else {
+                                ""
+                            };
+                            let f = if f.is_empty() { "top" } else { f };
+                            format!("{}{two}: {f}", p.name)
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
@@ -571,8 +631,14 @@ impl App {
                         format!("{} of its files. ", count(s.count))
                     };
                     ui.add(
-                        egui::Label::new(RichText::new(format!("{part}Also on {also}")).color(DIM))
-                            .truncate(),
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{part}{} {also}",
+                                if extra { "Stays on" } else { "Also on" }
+                            ))
+                            .color(DIM),
+                        )
+                        .truncate(),
                     )
                     .on_hover_text(&also);
                     let (t, c) = match () {
