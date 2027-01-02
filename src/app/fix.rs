@@ -229,19 +229,6 @@ impl App {
         }
     }
 
-    fn verify_one(&self, ui: &mut Ui, d: &Drive, todo: &mut Vec<Todo>) {
-        let mounted = self.mounted();
-        let on = self
-            .volume_of(d, &mounted)
-            .is_some_and(|v| !self.busy(&v.mount));
-        let r = ui
-            .add_enabled(on, egui::Button::new(format!("Full verify {}", d.name)))
-            .on_disabled_hover_text("Plug it in first");
-        if r.clicked() {
-            todo.push(Todo::Start(Kind::Check, d.id));
-        }
-    }
-
     /// Puts both drives side by side on the Backup page and compares them.
     fn compare_button(&self, ui: &mut Ui, a: i64, b: i64, todo: &mut Vec<Todo>) {
         let mounted = self.mounted();
@@ -422,58 +409,68 @@ impl App {
         match l.wrong {
             Wrong::List if l.useless() => {
                 let from = l.other.as_ref().map_or("the other drive", |o| &o.1);
-                let whole = l.safe() && l.verified >= l.both;
+                let other = if cfg!(windows) { "a Mac" } else { "Windows" };
+                let now = |on: bool| if on { Step::Now } else { Step::Later };
                 wrap(
                     ui,
-                    "It was repaired, and the check after that still found damage. Another repair \
-                     is unlikely to help. Wiping the drive and copying everything back does, \
-                     because that makes a new list of files.",
+                    "It was repaired, and the check after that still found damage. The same repair \
+                     again is unlikely to help. Your files stay where they are: nothing below \
+                     erases this drive.",
                     BAD,
                 );
-                let now = |on: bool| if on { Step::Now } else { Step::Later };
-                let t = format!("Read every file on {from}");
-                let s = if whole { Step::Done } else { now(l.safe()) };
-                step(ui, 2, s, &t, |ui| {
-                    wrap(
+                step(
+                    ui,
+                    2,
+                    now(l.safe()),
+                    "Read every file on both drives",
+                    |ui| {
+                        wrap(
                         ui,
-                        "A full verify shows that the good copy really is good, before this one \
-                         goes.",
+                        "The list of files can be damaged while the files are fine. A full verify \
+                         tells you which files are good, on this drive and on the other one. It \
+                         changes nothing.",
                         DIM,
                     );
-                    if let (false, Some(o)) = (whole, &l.other) {
-                        if let Some(o) = self.drives.iter().find(|x| x.id == o.0) {
-                            self.verify_one(ui, o, todo);
-                        }
-                    }
+                        self.verify_button(ui, d, l.other.as_ref().map(|o| o.0), todo);
+                    },
+                );
+                step(ui, 3, now(l.safe()), "Make a new second copy", |ui| {
+                    wrap(
+                        ui,
+                        &format!(
+                            "Choose {from} and a new drive on the Backup page, press Quick \
+                             compare, copy what's missing, and verify it. Then you have two good \
+                             copies again, without this drive."
+                        ),
+                        DIM,
+                    );
                 });
                 step(
                     ui,
-                    3,
-                    now(whole),
-                    "Make another copy on a third drive",
+                    4,
+                    Step::Later,
+                    &format!("Keep {} as an extra", d.name),
                     |ui| {
                         wrap(
                             ui,
-                            &format!(
-                                "Choose {from} and a new or spare drive on the Backup page, press \
-                             Quick compare, copy what's missing, and verify it. Without that, \
-                             {from} would be your only copy while this drive is wiped."
-                            ),
+                            "Don't copy anything new to it, because writing to a damaged list can \
+                         spoil files that are fine now. DITTO doesn't count it as a safe copy.",
                             DIM,
                         );
                     },
                 );
-                step(ui, 4, Step::Later, &format!("Wipe {}", d.name), |ui| {
+                step(ui, 5, Step::Later, "If you want to try more", |ui| {
                     wrap(
                         ui,
-                        "Right-click it on the Backup page and press Format. DITTO only \
-                         does that when two verified copies are on other drives. Then check its \
-                         health again. If it has errors after that too, the drive itself is going: \
-                         don't use it any more.",
+                        &format!(
+                            "Use another cable or dock, and check its health again. If that \
+                             doesn't help, {other} has its own repair, which can sometimes fix \
+                             what this computer's can't. Only do that once steps 1 to 3 are done."
+                        ),
                         DIM,
                     );
+                    check(ui, false, todo);
                 });
-                ui.horizontal(|ui| check(ui, false, todo));
                 if let Some(at) = l.checked {
                     let t = format!("Last checked {}", date_time(at));
                     ui.label(RichText::new(t).color(DIM));
