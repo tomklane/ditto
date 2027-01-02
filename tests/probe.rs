@@ -1,7 +1,7 @@
 #[cfg(windows)]
 #[test]
 fn probe() {
-    let s = r#"
+    let s = r##"
 $ErrorActionPreference='Continue'
 $v="$env:TEMP\probe.vhd"
 "create vdisk file=`"$v`" maximum=900 type=expandable`nselect vdisk file=`"$v`"`nattach vdisk`nconvert gpt`ncreate partition primary`nformat fs=exfat quick label=PROBE`nassign letter=P`n" | Out-File -Encoding ascii "$env:TEMP\d.txt"
@@ -46,7 +46,7 @@ Chk 'scan' @('/scan')
 "empty folder: " + [IO.Directory]::GetFileSystemEntries('P:\empty').Length
 "select vdisk file=`"$v`"`ndetach vdisk`n" | Out-File -Encoding ascii "$env:TEMP\d.txt"
 diskpart /s "$env:TEMP\d.txt" | Out-Null
-"#;
+"##;
     let p = std::env::temp_dir().join("probe.ps1");
     std::fs::write(&p, s).unwrap();
     let o = std::process::Command::new("powershell")
