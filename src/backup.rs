@@ -14,14 +14,14 @@ use crate::scan::{self, Progress};
 use crate::util::{now, plural, size};
 use crate::volumes::Volume;
 use anyhow::{bail, Context, Result};
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::Xxh3;
 
 pub const OLDER: &str = "_older_versions";
@@ -828,11 +828,22 @@ pub fn run(b: Backup) -> Result<Report> {
                 first.clone()
             } else {
                 // One more try for copies that didn't match.
-                for tx in to.iter().flatten() {
+                for (tx, h) in to.iter().zip(&threads) {
+                    let (Some(tx), Some(h)) = (tx, h) else {
+                        continue;
+                    };
                     let (mark, done) = bounded(1);
-                    if tx.send(Cmd::Mark(mark)).is_ok() {
-                        // Fails only when that drive has stopped.
-                        let _ = done.recv();
+                    if tx.send(Cmd::Mark(mark)).is_err() {
+                        continue;
+                    }
+                    // A drive that stopped meanwhile never answers, and the question stays in its
+                    // queue, so waiting for the answer alone could take forever.
+                    while let Err(RecvTimeoutError::Timeout) =
+                        done.recv_timeout(Duration::from_millis(50))
+                    {
+                        if h.is_finished() {
+                            break;
+                        }
                     }
                 }
                 collect(&b, &files, &out_rx, &mut cat, &mut report, &mut again)?;

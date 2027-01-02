@@ -600,28 +600,6 @@ mod tests {
         }
     }
 
-    /// Prints how long the computer still writes after the last byte was handed over.
-    #[test]
-    fn little_is_left_to_write_at_the_end() {
-        let t = tempfile::tempdir().unwrap();
-        let d = vec![9u8; 8 << 20];
-        for (what, size) in [("held in memory", 0), ("straight to the drive", 1 << 30)] {
-            let p = t.path().join("x");
-            let start = std::time::Instant::now();
-            let mut o = Out::create(&p, size).unwrap();
-            for _ in 0..128 {
-                o.write(&d).unwrap();
-            }
-            let written = start.elapsed();
-            o.finish(|_| Ok(())).unwrap();
-            eprintln!(
-                "{what}: 1 GB in {written:?}, then {:?}",
-                start.elapsed() - written
-            );
-            fs::remove_file(&p).unwrap();
-        }
-    }
-
     #[test]
     fn nothing_is_ever_written_over() {
         let t = tempfile::tempdir().unwrap();
