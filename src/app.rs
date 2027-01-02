@@ -901,6 +901,7 @@ impl App {
 
     fn bottom_bar(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
+        let mut quit = false;
         for j in &self.jobs {
             ui.horizontal(|ui| {
                 let files = j.progress.files.load(Ordering::Relaxed);
@@ -938,7 +939,23 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if j.stopping() {
-                        ui.label(RichText::new("Stopping…").color(DIM));
+                        let long = j.stopping_for() >= 10;
+                        if long && self.jobs.iter().all(|j| j.can_leave() && j.stopping()) {
+                            quit |= ui
+                                .button("Close DITTO now")
+                                .on_hover_text(
+                                    "Safe to do. Originals are only read, finished copies stay, \
+                                     and a half-made copy has a temporary name and is replaced \
+                                     next time. Eject the drives before you unplug them.",
+                                )
+                                .clicked();
+                        }
+                        let t = if long {
+                            "Stopping. Waiting for a drive to answer. Don't unplug it"
+                        } else {
+                            "Stopping…"
+                        };
+                        ui.label(RichText::new(t).color(if long { WARN } else { DIM }));
                     } else if j.kind != Kind::Format && ui.button("Stop").clicked() {
                         j.stop();
                     }
@@ -946,6 +963,10 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(now).small().color(DIM)).truncate());
                 });
             });
+        }
+        if quit {
+            // The job can't be reached while the drive keeps it waiting, so don't wait for it.
+            std::process::exit(0);
         }
         if !self.jobs.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(200));

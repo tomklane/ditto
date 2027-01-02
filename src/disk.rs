@@ -182,6 +182,93 @@ pub fn create_new(path: &Path) -> std::io::Result<File> {
     Ok(f)
 }
 
+/// Files at least this big are written past the computer's memory.
+const BIG: u64 = 32 << 20;
+
+/// A copy that's being written. Windows takes data faster than a drive can write it, and keeps
+/// the rest in memory, up to many gigabytes. Stopping then has to wait for all of that to reach
+/// the drive, and so does everything else. So big files go straight to the drive instead. On a
+/// Mac every file opened by [`create_new`] does.
+pub struct Out {
+    file: File,
+    at: u64,
+    #[cfg(windows)]
+    straight: Option<(File, Buf)>,
+}
+
+impl Out {
+    /// `size`: how big it's going to be, as far as is known.
+    pub fn create(path: &Path, size: u64) -> std::io::Result<Out> {
+        let file = create_new(path)?;
+        #[cfg(not(windows))]
+        let _ = size >= BIG;
+        #[cfg(windows)]
+        let straight = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+            let f = (size >= BIG).then(|| {
+                OpenOptions::new()
+                    .write(true)
+                    .custom_flags(FILE_FLAG_NO_BUFFERING)
+                    .open(path)
+            });
+            // Without it the copy is just as good, only slower to stop.
+            f.and_then(|f| f.ok()).map(|f| (f, Buf::new(4 << 20)))
+        };
+        Ok(Out {
+            file,
+            at: 0,
+            #[cfg(windows)]
+            straight,
+        })
+    }
+
+    #[cfg(not(windows))]
+    pub fn write(&mut self, d: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        self.file.write_all(d)?;
+        self.at += d.len() as u64;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn write(&mut self, mut d: &[u8]) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        // Only whole sectors can go straight to the drive. What's left at the end can't.
+        while self.at % ALIGN as u64 == 0 && d.len() >= ALIGN {
+            let Some((f, buf)) = &mut self.straight else {
+                break;
+            };
+            let n = d.len().min(buf.len()) / ALIGN * ALIGN;
+            buf[..n].copy_from_slice(&d[..n]);
+            let done = f.seek_write(&buf[..n], self.at)?;
+            self.at += done as u64;
+            d = &d[done..];
+            if done == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+        }
+        while !d.is_empty() {
+            let done = self.file.seek_write(d, self.at)?;
+            self.at += done as u64;
+            d = &d[done..];
+            if done == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything is on the drive after this.
+    pub fn finish(self, modified: impl FnOnce(&File) -> Result<()>) -> Result<()> {
+        #[cfg(windows)]
+        drop(self.straight);
+        modified(&self.file)?;
+        self.file.sync_all()?;
+        Ok(())
+    }
+}
+
 /// Moves a file or folder without ever replacing something that's already there.
 pub fn move_new(from: &Path, to: &Path) -> Result<()> {
     if fs::symlink_metadata(to).is_ok() {
@@ -485,6 +572,53 @@ mod tests {
                 }
             }
             assert!(got == data, "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_big_copy_is_the_same_whatever_its_size() {
+        let t = tempfile::tempdir().unwrap();
+        for (len, piece) in [
+            (BIG as usize, 8 << 20),
+            (BIG as usize + 1, 8 << 20),
+            (BIG as usize + 12_345, 8 << 20),
+            // Pieces that don't end where a sector does.
+            (BIG as usize + 777, 1_000_001),
+            (BIG as usize + 777, 4096 * 3 + 5),
+            (5000, 4096),
+            (0, 1),
+        ] {
+            let p = t.path().join(format!("f{len}-{piece}"));
+            let data: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            let mut o = Out::create(&p, len as u64).unwrap();
+            for d in data.chunks(piece) {
+                o.write(d).unwrap();
+            }
+            o.finish(|_| Ok(())).unwrap();
+            assert!(fs::read(&p).unwrap() == data, "{len} bytes by {piece}");
+            fs::remove_file(&p).unwrap();
+        }
+    }
+
+    /// Prints how long the computer still writes after the last byte was handed over.
+    #[test]
+    fn little_is_left_to_write_at_the_end() {
+        let t = tempfile::tempdir().unwrap();
+        let d = vec![9u8; 8 << 20];
+        for (what, size) in [("held in memory", 0), ("straight to the drive", 1 << 30)] {
+            let p = t.path().join("x");
+            let start = std::time::Instant::now();
+            let mut o = Out::create(&p, size).unwrap();
+            for _ in 0..128 {
+                o.write(&d).unwrap();
+            }
+            let written = start.elapsed();
+            o.finish(|_| Ok(())).unwrap();
+            eprintln!(
+                "{what}: 1 GB in {written:?}, then {:?}",
+                start.elapsed() - written
+            );
+            fs::remove_file(&p).unwrap();
         }
     }
 

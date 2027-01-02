@@ -17,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -438,7 +438,7 @@ impl Writer {
         let target = self.root.join(&f.rel);
         let part = self.part(f);
         let mut err: Option<anyhow::Error> = None;
-        let mut file = match self.start(&target, &part) {
+        let mut file = match self.start(f, &target, &part) {
             Ok(x) => Some(x),
             Err(e) => {
                 err = Some(e);
@@ -449,9 +449,12 @@ impl Writer {
         let want = loop {
             match rx.recv() {
                 Ok(Cmd::Data(d)) => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        // It's thrown away, so there's no use in writing the rest.
+                        err.get_or_insert_with(|| anyhow::anyhow!("Stopped"));
+                    }
                     if let (Some(x), None) = (&mut file, &err) {
-                        if let Err(e) = self.hit(Stage::Write, &part).and_then(|_| x.write_all(&d))
-                        {
+                        if let Err(e) = self.hit(Stage::Write, &part).and_then(|_| x.write(&d)) {
                             err = Some(e.into());
                         }
                         self.lane.bytes.fetch_add(d.len() as u64, Ordering::Relaxed);
@@ -466,15 +469,15 @@ impl Writer {
         }
         let want = want.map_err(anyhow::Error::msg)?;
         let file = file.context("Not open")?;
-        file.set_modified(f.modified)
-            .or_else(|_| {
-                file.set_modified(
-                    UNIX_EPOCH + std::time::Duration::from_secs(f.mtime.max(0) as u64),
-                )
-            })
-            .context("Couldn't set the file's date")?;
-        file.sync_all()?;
-        drop(file);
+        file.finish(|file| {
+            file.set_modified(f.modified)
+                .or_else(|_| {
+                    file.set_modified(
+                        UNIX_EPOCH + std::time::Duration::from_secs(f.mtime.max(0) as u64),
+                    )
+                })
+                .context("Couldn't set the file's date")
+        })?;
         self.hit(Stage::Written, &part)?;
         let got = if self.verify {
             *self.lane.note.lock().unwrap() = format!("Verifying {}", f.rel);
@@ -505,7 +508,7 @@ impl Writer {
         disk::read_label(&self.root).is_some_and(|l| l.id == self.label)
     }
 
-    fn start(&self, target: &Path, part: &Path) -> Result<fs::File> {
+    fn start(&self, f: &Original, target: &Path, part: &Path) -> Result<disk::Out> {
         if !self.is_here() {
             bail!("The drive is gone");
         }
@@ -518,7 +521,7 @@ impl Writer {
         if part.exists() {
             fs::remove_file(part)?;
         }
-        Ok(disk::create_new(part)?)
+        Ok(disk::Out::create(part, f.size)?)
     }
 
     fn hit(&self, s: Stage, p: &Path) -> io::Result<()> {

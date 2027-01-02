@@ -172,12 +172,31 @@ pub struct Job {
     /// Bytes to read, when known.
     pub total: Arc<AtomicU64>,
     pub cancel: Arc<AtomicBool>,
+    /// When it was told to stop.
+    pub stopped: Mutex<Option<Instant>>,
     pub outcome: Arc<Mutex<Option<Outcome>>>,
 }
 
 impl Job {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.stopped
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Instant::now);
+    }
+    /// It only reads and copies, so DITTO can be closed without waiting for it: finished copies
+    /// stay, and a half-made one has a temporary name.
+    pub fn can_leave(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Backup | Kind::Scan | Kind::Check | Kind::Verify | Kind::Fingerprint
+        )
+    }
+    /// How many seconds it has been stopping for.
+    pub fn stopping_for(&self) -> u64 {
+        let at = *self.stopped.lock().unwrap();
+        at.map_or(0, |t| t.elapsed().as_secs())
     }
     pub fn stopping(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
@@ -227,6 +246,7 @@ pub fn start(
         progress: Arc::default(),
         total: Arc::default(),
         cancel: Arc::default(),
+        stopped: Mutex::default(),
         outcome: Arc::default(),
     };
     let w = Work {
