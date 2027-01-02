@@ -242,12 +242,19 @@ fn its_copies_stop_counting_before_anything_is_erased() {
 
 /// The same drive, wherever it is now.
 fn v_now(i: &Image, v: &Volume) -> Volume {
-    let d = i.disk();
-    let p = d.parts.iter().find(|p| !p.reserved).unwrap();
-    Volume {
-        mount: p.mount.clone().unwrap(),
-        ..v.clone()
+    // The system can take a moment to open it again.
+    for _ in 0..40 {
+        let d = i.disk();
+        let p = d.parts.iter().find(|p| !p.reserved).unwrap();
+        if let Some(m) = &p.mount {
+            return Volume {
+                mount: m.clone(),
+                ..v.clone()
+            };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
     }
+    panic!("The drive didn't come back");
 }
 
 /// A virtual disk, attached for as long as this exists.

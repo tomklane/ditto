@@ -450,9 +450,7 @@ fn mend(mount: &Path) -> Result<String> {
         .args(["repairVolume", at])
         .output()
         .context("Can't start macOS' repair")?;
-    let _ = std::process::Command::new("/usr/sbin/diskutil")
-        .args(["mount", at])
-        .output();
+    open_again(at);
     let t = tidy(&format!(
         "{}{}",
         String::from_utf8_lossy(&o.stdout),
@@ -550,10 +548,27 @@ fn look_inside(mount: &Path, h: &mut Health) -> Result<()> {
         h.say(MESSY);
     }
     // A damaged one may not open by itself any more.
-    let _ = std::process::Command::new("/usr/sbin/diskutil")
-        .args(["mount", at])
-        .output();
+    open_again(at);
     Ok(())
+}
+
+/// Opens a drive after macOS closed it, and waits until it's there. That can take a moment.
+#[cfg(target_os = "macos")]
+fn open_again(at: &str) {
+    for _ in 0..20 {
+        let _ = std::process::Command::new("/usr/sbin/diskutil")
+            .args(["mount", at])
+            .output();
+        let there = crate::format::info(at).is_ok_and(|i| {
+            i["MountPoint"]
+                .as_str()
+                .is_some_and(|m| !m.is_empty() && Path::new(m).is_dir())
+        });
+        if there {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
