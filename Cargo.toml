@@ -1,6 +1,6 @@
 [package]
 name = "ditto"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "DITTO: Drive Index, Transfer, Tracking and Organizer"
 license = "MIT"

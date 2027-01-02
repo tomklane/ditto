@@ -229,6 +229,19 @@ impl App {
         }
     }
 
+    fn verify_one(&self, ui: &mut Ui, d: &Drive, todo: &mut Vec<Todo>) {
+        let mounted = self.mounted();
+        let on = self
+            .volume_of(d, &mounted)
+            .is_some_and(|v| !self.busy(&v.mount));
+        let r = ui
+            .add_enabled(on, egui::Button::new(format!("Full verify {}", d.name)))
+            .on_disabled_hover_text("Plug it in first");
+        if r.clicked() {
+            todo.push(Todo::Start(Kind::Check, d.id));
+        }
+    }
+
     /// Puts both drives side by side on the Backup page and compares them.
     fn compare_button(&self, ui: &mut Ui, a: i64, b: i64, todo: &mut Vec<Todo>) {
         let mounted = self.mounted();
@@ -407,6 +420,65 @@ impl App {
         };
         let ready = l.safe() || f.anyway;
         match l.wrong {
+            Wrong::List if l.useless() => {
+                let from = l.other.as_ref().map_or("the other drive", |o| &o.1);
+                let whole = l.safe() && l.verified >= l.both;
+                wrap(
+                    ui,
+                    "It was repaired, and the check after that still found damage. Another repair \
+                     is unlikely to help. Wiping the drive and copying everything back does, \
+                     because that makes a new list of files.",
+                    BAD,
+                );
+                let now = |on: bool| if on { Step::Now } else { Step::Later };
+                let t = format!("Read every file on {from}");
+                let s = if whole { Step::Done } else { now(l.safe()) };
+                step(ui, 2, s, &t, |ui| {
+                    wrap(
+                        ui,
+                        "A full verify shows that the good copy really is good, before this one \
+                         goes.",
+                        DIM,
+                    );
+                    if let (false, Some(o)) = (whole, &l.other) {
+                        if let Some(o) = self.drives.iter().find(|x| x.id == o.0) {
+                            self.verify_one(ui, o, todo);
+                        }
+                    }
+                });
+                step(
+                    ui,
+                    3,
+                    now(whole),
+                    "Make another copy on a third drive",
+                    |ui| {
+                        wrap(
+                            ui,
+                            &format!(
+                                "Choose {from} and a new or spare drive on the Backup page, press \
+                             Quick compare, copy what's missing, and verify it. Without that, \
+                             {from} would be your only copy while this drive is wiped."
+                            ),
+                            DIM,
+                        );
+                    },
+                );
+                step(ui, 4, Step::Later, &format!("Wipe {}", d.name), |ui| {
+                    wrap(
+                        ui,
+                        "Right-click it on the Backup page and press Format. DITTO only \
+                         does that when two verified copies are on other drives. Then check its \
+                         health again. If it has errors after that too, the drive itself is going: \
+                         don't use it any more.",
+                        DIM,
+                    );
+                });
+                ui.horizontal(|ui| check(ui, false, todo));
+                if let Some(at) = l.checked {
+                    let t = format!("Last checked {}", date_time(at));
+                    ui.label(RichText::new(t).color(DIM));
+                }
+            }
             Wrong::List => {
                 // The error may be from before a repair that Windows did by itself.
                 let first = l.repaired();
@@ -538,7 +610,7 @@ fn outcome(ui: &mut Ui, r: &Repaired) {
              names, sizes and dates.",
             plural(r.kept, "file", "files")
         );
-        wrap(ui, &t, GOOD);
+        wrap(ui, &t, if r.health.good() { GOOD } else { theme::TEXT });
     } else {
         let t = format!(
             "The repair is done, but {} gone or different now. Get them back from the other \
@@ -550,5 +622,9 @@ fn outcome(ui: &mut Ui, r: &Repaired) {
         );
         wrap(ui, &t, BAD);
         problems(ui, &r.lost[..r.lost.len().min(12)], WARN);
+    }
+    let found = health::findings(&r.health.details);
+    if !r.health.good() && !found.is_empty() {
+        super::health::said(ui, &found);
     }
 }

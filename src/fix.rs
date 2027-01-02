@@ -39,12 +39,21 @@ pub struct Fix {
     pub pieces: Option<(u64, u64, i64)>,
     /// When DITTO last checked the drive's health, if it kept that.
     pub checked: Option<i64>,
+    /// When DITTO last had it repaired.
+    pub mended: Option<i64>,
 }
 
 impl Fix {
     /// Would anything be at risk if this drive lost files?
     pub fn safe(&self) -> bool {
         self.other.is_some() && self.only.0 == 0
+    }
+    /// It was repaired, and the check after that still found damage. Another repair won't help.
+    pub fn useless(&self) -> bool {
+        self.wrong == Wrong::List
+            && self
+                .mended
+                .is_some_and(|m| self.checked.is_some_and(|c| c >= m))
     }
     /// It was repaired after it was last checked, so the error may be gone already.
     pub fn repaired(&self) -> bool {
@@ -86,6 +95,7 @@ pub fn look(cat: &Catalog, drive: i64) -> Result<Option<Fix>> {
             (n, s, at)
         }),
         checked: cat.last_log("Checked health", &format!("{}: ", me.name))?,
+        mended: cat.last_log("Repaired", &format!("{}: done", me.name))?,
     };
     let Some(set) = set_of(&me.name).map(|s| s.0) else {
         return Ok(Some(fix));

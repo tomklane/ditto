@@ -585,7 +585,82 @@ fn tidy(t: &str) -> String {
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.contains("percent complete") && !l.contains('%'))
         .collect();
-    v[v.len().saturating_sub(40)..].join("\n")
+    // What's wrong comes first, and there can be thousands of lines of it.
+    if v.len() > 100 {
+        let (a, b) = (&v[..75], &v[v.len() - 20..]);
+        return format!("{}\n…\n{}", a.join("\n"), b.join("\n"));
+    }
+    v.join("\n")
+}
+
+/// The lines in which the system names what's wrong, without what it always says.
+pub fn findings(details: &str) -> Vec<String> {
+    const USUAL: [&str; 26] = [
+        "the repair:",
+        "the check after it:",
+        "the type of the file system",
+        "insufficient storage available",
+        "other shadow copy data",
+        "volume serial number",
+        "volume label is",
+        "volume dismounted",
+        "windows is verifying",
+        "file and folder verification is complete",
+        "windows has scanned",
+        "windows has made corrections",
+        "windows has checked",
+        "windows has found errors",
+        "windows found errors",
+        "because disk checking was run without",
+        "you must run disk checking",
+        "no further action",
+        "total disk space",
+        "in bad sectors",
+        "in use by the system",
+        "available on disk",
+        "in each allocation unit",
+        "total allocation units",
+        "allocation units available",
+        "the volume is in use by another process",
+    ];
+    let usual = |l: &str| {
+        let l = l.to_lowercase();
+        USUAL.iter().any(|u| l.contains(u))
+            || l.starts_with("might report errors")
+            || (l.contains(" kb in ") && (l.contains(" files") || l.contains(" indexes")))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for l in details.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if !usual(l) && !out.iter().any(|o| o == l) {
+            out.push(l.into());
+        }
+    }
+    out
+}
+
+/// Keeps what the system said about a drive, newest first, so it can be looked up later.
+pub fn keep_text(dir: &Path, name: &str, when: &str, h: &Health) -> Result<PathBuf> {
+    let safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || " _-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::fs::create_dir_all(dir)?;
+    let p = dir.join(format!("{safe}.txt"));
+    let old = std::fs::read_to_string(&p).unwrap_or_default();
+    let mut t = format!("===== {name}, {when} =====\n");
+    for x in &h.trouble {
+        t += &format!("DITTO: {x}\n");
+    }
+    t += &format!("{}\n\n{old}", h.details);
+    let end = t.char_indices().nth(100_000).map_or(t.len(), |c| c.0);
+    std::fs::write(&p, &t[..end])?;
+    Ok(p)
 }
 
 #[cfg(test)]
@@ -668,6 +743,30 @@ mod tests {
         assert!(h.why().contains("Empty that"));
         // A folder isn't a drive, so its size says nothing.
         assert_eq!(hidden(&crate::volumes::folder(d.path()), 0, 0, 0), None);
+    }
+
+    #[test]
+    fn only_what_is_wrong_is_named() {
+        let t = "The type of the file system is exFAT.\nVolume Serial Number is E4BD-9CAE\n\
+                 Windows is verifying files and folders...\n\
+                 Corruption was found while examining files in directory \\A (12).\n\
+                 Corruption was found while examining files in directory \\A (12).\n\
+                 File and folder verification is complete.\n904960 KB total disk space.\n\
+                 24480 KB in 4 files.\n96 KB in 3 indexes.\n";
+        assert_eq!(
+            findings(t),
+            ["Corruption was found while examining files in directory \\A (12)."]
+        );
+        let d = tempfile::tempdir().unwrap();
+        let h = Health {
+            details: t.into(),
+            ..Default::default()
+        };
+        keep_text(d.path(), "Backup/1 A", "one", &h).unwrap();
+        let p = keep_text(d.path(), "Backup/1 A", "two", &h).unwrap();
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(s.find("two").unwrap() < s.find("one").unwrap());
+        assert!(p.ends_with("Backup_1 A.txt"));
     }
 
     #[test]

@@ -280,8 +280,9 @@ fn add(
         if name == disk::HOLD_DIR {
             return Ok(());
         }
-        let list = fs::read_dir(path).and_then(|r| {
-            r.map(|e| e.map(|e| e.path()))
+        let list = disk::list(path).and_then(|r| {
+            r.into_iter()
+                .map(|e| e.map(|e| e.path()))
                 .collect::<io::Result<Vec<_>>>()
         });
         let mut list = match list {

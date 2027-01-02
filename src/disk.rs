@@ -182,6 +182,34 @@ pub fn create_new(path: &Path) -> std::io::Result<File> {
     Ok(f)
 }
 
+/// What's in a folder. Some drivers, such as those that let Windows read a Mac drive, answer "there
+/// are no more files" for an empty folder, which isn't an error.
+pub fn list(dir: &Path) -> std::io::Result<Vec<std::io::Result<fs::DirEntry>>> {
+    match fs::read_dir(dir) {
+        Ok(r) => {
+            let mut v = Vec::new();
+            for e in r {
+                let bad = e.is_err();
+                if !matches!(&e, Err(e) if no_more(e)) {
+                    v.push(e);
+                }
+                // A drive that vanished repeats the same error for ever.
+                if bad {
+                    break;
+                }
+            }
+            Ok(v)
+        }
+        Err(e) if no_more(&e) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Windows' ERROR_NO_MORE_FILES.
+fn no_more(e: &std::io::Error) -> bool {
+    cfg!(windows) && e.raw_os_error() == Some(18)
+}
+
 /// Files at least this big are written past the computer's memory.
 const BIG: u64 = 32 << 20;
 
@@ -573,6 +601,18 @@ mod tests {
             }
             assert!(got == data, "{len} bytes");
         }
+    }
+
+    #[test]
+    fn the_end_of_a_list_is_not_an_error() {
+        let t = tempfile::tempdir().unwrap();
+        assert!(list(t.path()).unwrap().is_empty());
+        fs::write(t.path().join("a"), "a").unwrap();
+        assert_eq!(list(t.path()).unwrap().len(), 1);
+        assert!(list(&t.path().join("gone")).is_err());
+        let e = |n| no_more(&std::io::Error::from_raw_os_error(n));
+        assert_eq!(e(18), cfg!(windows));
+        assert!(!e(5) && !e(21));
     }
 
     #[test]

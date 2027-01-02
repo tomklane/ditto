@@ -675,11 +675,16 @@ fn a_real_disk_is_formatted_named_and_used() {
             .mount
             .clone()
             .unwrap();
-        format::eject(&Volume {
+        // macOS can still be busy with a drive it has just opened.
+        let mut left = 10;
+        while let Err(e) = format::eject(&Volume {
             mount: v.clone(),
             ..ditto::volumes::folder(&v)
-        })
-        .unwrap();
+        }) {
+            left -= 1;
+            assert!(left > 0, "{e:#}");
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
         assert!(!v.exists());
     }
 }

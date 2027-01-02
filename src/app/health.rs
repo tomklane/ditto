@@ -99,6 +99,11 @@ impl App {
                     let name = self.drive_name(d);
                     let t = if h.good() { "in order" } else { "has errors" };
                     self.cat.log("Checked health", &format!("{name}: {t}"))?;
+                    if !h.details.is_empty() {
+                        let when = date_time(util::now());
+                        let dir = util::data_dir().join("health reports");
+                        health::keep_text(&dir, &name, &when, &h)?;
+                    }
                 }
                 // A full check knows more than a quick look.
                 if full && !self.cat.problems_of(d, health::STATUS)?.is_empty() {
@@ -277,11 +282,31 @@ fn result(ui: &mut Ui, h: &Health) {
             DIM,
         );
     }
+    let found = health::findings(&h.details);
+    if h.files == Some(false) && !found.is_empty() {
+        said(ui, &found);
+    }
     if !h.details.is_empty() {
         egui::CollapsingHeader::new("What the system said").show(ui, |ui| {
+            if ui.button("Copy this text").clicked() {
+                ui.ctx().copy_text(h.details.clone());
+            }
             egui::ScrollArea::vertical()
                 .max_height(170.0)
                 .show(ui, |ui| wrap(ui, &h.details, DIM));
         });
+    }
+}
+
+/// What the system names as wrong, in its own words.
+pub(super) fn said(ui: &mut Ui, found: &[String]) {
+    let who = if cfg!(windows) { "Windows" } else { "macOS" };
+    ui.label(RichText::new(format!("{who} found:")).color(DIM));
+    for l in found.iter().take(6) {
+        wrap(ui, l, WARN);
+    }
+    if found.len() > 6 {
+        let t = format!("and {} more lines", found.len() - 6);
+        ui.label(RichText::new(t).color(DIM));
     }
 }

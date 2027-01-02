@@ -104,6 +104,28 @@ fn leftovers_of_a_repair_say_it_was_done() {
 }
 
 #[test]
+fn it_says_when_a_repair_did_not_help() {
+    let t = set();
+    let b = t.id("Backup1 B");
+    say(&t, "Backup1 B", HEALTH, MESSY);
+    let look = || fix::look(&t.cat(), b).unwrap().unwrap();
+    assert!(!look().useless());
+    t.cat()
+        .log("Checked health", "Backup1 B: has errors")
+        .unwrap();
+    assert!(!look().useless());
+    // Repairs of another drive, and ones that didn't work, say nothing about this.
+    t.cat().log("Repaired", "Backup1 A: done").unwrap();
+    t.cat().log("Repaired", "Backup1 B: failed").unwrap();
+    assert!(!look().useless());
+    t.cat().log("Repaired", "Backup1 B: done").unwrap();
+    t.cat()
+        .log("Checked health", "Backup1 B: has errors")
+        .unwrap();
+    assert!(look().useless() && !look().repaired());
+}
+
+#[test]
 fn a_repair_only_starts_when_it_is_safe_and_says_what_it_cost() {
     let t = set();
     let ran = Cell::new(0);

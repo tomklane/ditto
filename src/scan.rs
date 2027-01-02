@@ -220,7 +220,7 @@ impl Walker<'_> {
         }
         *self.progress.now.lock().unwrap() = shown.to_string();
         let mut t = DirTotals::default();
-        let entries = match fs::read_dir(path) {
+        let entries = match crate::disk::list(path) {
             Ok(e) => e,
             Err(e) if parent.is_none() => bail!("Can't read this drive: {e}"),
             Err(e) => {
